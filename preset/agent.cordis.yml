@@ -1,11 +1,13 @@
 # Workflow — one agent preset that combines three capabilities into a single
 # software-delivery line:
 #
-#   1. dsh-ops Native tools (files + shell + progressive discovery) through the
-#      public `dsh-ops/integration` entry only — never a private lib/* path;
+#   1. the official host tool surface (files + shell + progressive discovery).
+#      0.5.0 deliberately does NOT mount the dsh-ops Native integration row —
+#      see the "OPS Native integration — TEMPORARILY NOT MOUNTED" section below
+#      for the upstream race that forced it and for the restore condition;
 #   2. a turn-boundary guard that asks for real verification evidence and stops
 #      repeated same-idea failures (`turn-guard.mjs`, preset plane only);
-#   3. a curated 22-skill method pack (routing, project entry, engineering
+#   3. a curated 26-skill method pack (routing, project entry, engineering
 #      baseline, Matt Pocock methods, seven stack loop skills).
 #
 # Every row after the first four mirrors the shipped `standard` preset row for
@@ -29,10 +31,10 @@
       主线：复述目标 → 判断档位 → 实现 → 验证 → 汇报。
       - 快速档：目标明确、改动小、风险低；直接改并验证。
       - 标准档：多文件或可见行为变化；先给 3–6 步简短计划，再实现。
-      - 深入档：需求含糊、高风险、结构变化；先澄清/建模/写规格，文档落盘后停在执行前，由用户决定何时按文档执行，复杂时拆分并行委派。
-      - 长任务是正交分支：用 st-ledger / st-context-reset / to-tickets / handoff。
+      - 深入档：需求含糊、高风险、结构变化；先澄清/建模/写规格（这一段切宿主 plan mode：只读由宿主强制，写完用 exit_plan_mode 提交审批），文档落盘后停在执行前，由用户决定何时按文档执行，复杂时拆分并行委派。
+      - 长任务是正交分支：用 st-ledger / st-context-reset / to-tickets / handoff；接手已有长任务前先用 session_search 召回同仓库历史会话的结论与失败方案，不要重新推导。
 
-      多 agent 协作：复杂/深入档或长任务，一旦能拆出 2 个以上边界清晰、可独立推进的子任务，先把工作拆成自包含任务并主动委派——用 subagent（全新上下文，可并行）或 subagent_fork（继承当前上下文）；宽搜索、批量阅读、日志/数据普查、独立评审优先交给子代理；大批量扇出用 workflow。主线只保留目标、关键决策、跨子任务集成与验收；子代理只回传结论、证据（命令/退出码/文件:行）与文件指针，不回传大段原始输出，避免上下文膨胀。简单任务不要为委派而委派。
+      多 agent 协作：复杂/深入档或长任务，一旦能拆出 2 个以上边界清晰、可独立推进的子任务，先把工作拆成自包含任务并主动委派——用 subagent（全新上下文，可并行）或 subagent_fork（继承当前上下文）；宽搜索、批量阅读、日志/数据普查、独立评审优先交给子代理；大批量扇出用 workflow。主线只保留目标、关键决策、跨子任务集成与验收；子代理只回传结论、证据（命令/退出码/文件:行）与文件指针，不回传大段原始输出，避免上下文膨胀。会改文件的并行子任务各自在独立 git worktree 里做（宿主提供 worktree 工具时），避免互相覆盖；宿主没有该能力时改成串行，或只让一个子代理动文件。简单任务不要为委派而委派。
 
       项目入口：进入代码项目先查 `.agent/AGENTS.md`；存在则读取遵循、不覆盖；缺失则加载 wf-project-init，扫描后创建，只写事实、未知标「待确认」。深入/长任务记录放 `.agent/workflow/`（长任务进度按任务命名，一个任务一个文件），快速档不建过程文档。
 
@@ -64,16 +66,44 @@
 - id: workflow-behavior
   name: ./behavior.mjs
 
-# ── OPS Native integration ──────────────────────────────────────────────────
-
-# The stable public entry only. This row is scoped to the preset, so it cannot
-# change dsh-ops' global settings or another preset's consumer plan. The preset
-# id must equal the declaration id above; resident inspect/glob/grep stay on,
-# `ops_bash` is published where the host allows it, and official read/glob/grep
-# are deduplicated in favor of their OPS counterparts. Official write/edit
-# remain available; the host PowerShell row is kept.
-- id: ops-integration
-  name: ./ops-integration.mjs
+# ── OPS Native integration — TEMPORARILY NOT MOUNTED ────────────────────────
+#
+# 0.5.0 ships WITHOUT this row. The module still exists and is still correct
+# (`preset/ops-integration.mjs` is untouched); only the mount is gone.
+#
+# Why it was removed
+#   dsh-ops@0.5.7 `lib/integration/diagnostics.js` has a non-idempotent
+#   `attach()`: the de-duplication guard reads `entries.has(agent)` but the
+#   write `entries.set(agent, …)` happens AFTER `await agent.ctx.plugin(…)`.
+#   Four `reconcile()` triggers are fire-and-forget (`void`): the ownScopes
+#   change, the `session/event` + `agent-preset/selected` pair, the
+#   `gate.watch` binding change, and the first pass. Two of them landing in the
+#   same await window register `ops_status` twice and the host dies with
+#   `tool "ops_status" is already registered in this scope`.
+#   Only presets that mount this row can hit it: the built-in modes are
+#   minimal / standard / ptc / ops-ptc / cordis — `workflow` is not one of them,
+#   so our external binding plus the `agent-preset/selected` event a workflow
+#   session writes always overlaps the initial pass. There is no config escape:
+#   `mountDiagnostics()` is called unconditionally before `config.enabled` is
+#   read, `ops_status` is registered in exactly one place, and
+#   `consumer/options.js` exposes no diagnostics switch.
+#
+# Restore condition
+#   When upstream makes `attach()` idempotent (or the `void reconcile()`
+#   triggers are awaited/serialized), put this row back verbatim — nothing else
+#   has to change, the module is preserved as-is:
+#
+#     - id: ops-integration
+#       name: ./ops-integration.mjs
+#
+# Impact of the removal
+#   A Workflow session now runs on the official tool surface: host `bash` /
+#   `pwsh` for shell, official `read` / `write` / `edit` / `glob` / `grep` for
+#   files, and no `ops_*` tool at all. The guard keeps working — it treats OPS
+#   as a soft dependency (`SHELL_TOOLS` still lists `ops_bash`, `mutations.mjs`
+#   still reads `meta.opsOutcome`) — but evidence strength degrades to the
+#   official shell facts + the tool allowlist + host-observed changes
+#   (`workspace/changes`). `observed: true` below is what carries that weight.
 
 # ── turn guard ──────────────────────────────────────────────────────────────
 
@@ -81,14 +111,35 @@
 # guard reads the turn's durable log, and when a rule is violated it steers one
 # short message back so the turn runs another step. It never blocks the turn
 # on its own failure, and its budget lives only in this mounted instance.
+#
+# Options beyond the original six:
+#   escalate / anyFailStreak  — any repeated failures, not only identical ones.
+#   maxSteersPerChain         — steers allowed between two human messages, so a
+#                               goal driver cannot turn the guard into a loop.
+#   observed                  — read the host's own `workspace/changes` summary
+#                               so writers outside the tool list still count.
+#   persist / pressureThreshold — ask for a progress-file update before context
+#                               pressure makes the facts unrecoverable.
+#   pending / pendingFiles    — unfinished checklist items block the close; off
+#                               by default because a false positive is costly.
+#   telemetry / telemetryFile — one JSON line per decision, written outside the
+#                               repository, so rule changes can be measured.
 - id: turn-guard
   name: ./turn-guard.mjs
   config:
     enabled: true
     evidence: true
     unstick: true
+    escalate: true
+    observed: true
+    persist: true
+    pending: false
+    telemetry: true
     failStreak: 2
+    anyFailStreak: 3
     maxSteersPerTurn: 2
+    maxSteersPerChain: 4
+    pressureThreshold: 0.6
     includeSubagents: true
     evidenceScope: balanced
     assumeOfficialShellSuccess: true
@@ -96,9 +147,49 @@
     checkTools: [bash, pwsh, ops_bash]
     documentationSuffixes: ['.md', '.mdx', '.txt', '.rst', '.adoc']
 
+# ── command surface ─────────────────────────────────────────────────────────
+
+# `/wf-*` entries. Registration is scope-layered by the host, so these commands
+# exist only in sessions on this preset. Five of them load the skills that ship
+# with `disable-model-invocation: true` (the model cannot load those itself);
+# `/wf-status` reads the guard's decision telemetry and `/wf-stop` resets the
+# guard's steer chain and per-turn budget for the current session.
+#
+# The row registers nothing when the host has no `commands` service, so a
+# minimal host still mounts this preset.
+- id: workflow-commands
+  name: ./commands.mjs
+
+# ── task board: tickets ↔ Team tasks ───────────────────────────────────────
+
+# `/wf-board [status|on|off|import [特性]|sync|help]`. Two halves:
+#
+#   - the **mapping** from the markdown tickets `to-tickets` writes
+#     (`.agent/workflow/tickets/<feature>/<NN>-<slug>.md`) to Team tasks:
+#     subject ↔ title, description ↔ "What to build" + acceptance items,
+#     blockedBy ↔ the ticket numbers, writeScopes ↔ the declared write range.
+#     The mapping file lives under `$DSH_HOME/oh-my-workflow/boards/`, never in
+#     the repository, and its per-ticket hash makes the import **idempotent**:
+#     a ticket already recorded is skipped, and a ticket edited after import is
+#     reported as drift instead of being silently rewritten.
+#   - the **Team switch**, which this row deliberately does NOT touch at mount.
+#     `agentTeams.setEnabled()` is a session-level durable choice; turning it on
+#     from a preset row would give every Workflow session a task board the user
+#     never asked for. The user does it through `/wf-board on` and sees the state
+#     before and after; `/wf-board off` undoes it.
+#
+# markdown stays a source of truth: nothing here writes a ticket back.
+#
+# `agentTeams` is in the base layer, so this row works on a base-only host; when
+# it is absent (or the host's shape changed) every sub-command answers with a
+# stated reason and the preset still mounts.
+- id: workflow-task-board
+  name: ./task-board.mjs
+
 # ── shell ───────────────────────────────────────────────────────────────────
 
-# Same pair as the standard preset; the OPS shell row adds `ops_bash` on top.
+# Same pair as the standard preset. With the OPS row unmounted these are the
+# only shell tools, and they are what the guard accepts as verification facts.
 - id: tool-bash
   name: '@deepseek-ai/dsh-tool-bash'
   disabled: !!js process.platform === 'win32'
@@ -249,7 +340,8 @@
       config:
         provider: spawn
         toolName: subagent
-        modelSelectionSettings: true
+        modelSelection: true
+        modelDiscovery: true
         backgroundMode: continuable
 
     - id: tool-subagent-fork

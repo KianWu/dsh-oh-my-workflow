@@ -15,7 +15,7 @@
       config:
         id: workflow
         name: Workflow
-        description: 开箱即用的 AI 软件交付工作流：自动判断任务大小，按「快速 / 标准 / 深入」三档推进；22 个技能覆盖需求追问、写规格、拆工单、实现、评审、验证与交接；内置轮次守卫——改完必须跑真实验证，同一个修法失败两次就停下来重新核对前提，避免 AI 反复瞎改。灵感来自 Karpathy 的 AI 编程四原则与 Matt Pocock 的工程技能包。
+        description: 开箱即用的 AI 软件交付工作流：自动判断任务大小，按「快速 / 标准 / 深入」三档推进；25 个技能覆盖需求追问、写规格、拆工单、实现、评审、验证与交接；内置轮次守卫——改完必须跑真实验证，同一个修法失败两次就停下来重新核对前提，避免 AI 反复瞎改。灵感来自 Karpathy 的 AI 编程四原则与 Matt Pocock 的工程技能包。
         order: 7
         plugins:
           - id: workflow-composition
@@ -32,3 +32,14 @@
       config:
         presetId: workflow
         fallbackId: standard
+
+    # Host half of the workflow UI. It serves ONE authenticated POST route
+    # (`/api/oh-my-workflow.snapshot`) with the facts the client cannot derive
+    # from durable events: the guard's steer chain, the options in force and
+    # the telemetry summary. It is a ROOT row on purpose — `connection.fetch`
+    # routes are profile-global, and the host's Remote gateway only discovers
+    # services on its own root context — so preset scoping is enforced inside
+    # the handler instead (a non-workflow session gets `workflow: false`).
+    - id: workflow-client-support
+      name: "./preset/client-support.mjs"
+

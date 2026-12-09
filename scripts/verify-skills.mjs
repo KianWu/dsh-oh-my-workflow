@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 /**
- * Skill pack check: 22 named skills, frontmatter that will actually enter the
+ * Skill pack check: 25 named skills, frontmatter that will actually enter the
  * catalog, descriptions the catalog cap will not truncate, working relative
  * links, and source/licence records for every skill.
  *
  * These are the failures that install silently: a missing frontmatter field
  * hides one skill from the catalog, a wrong directory name breaks `/name`
  * gestures, and a missing side file breaks the instruction that links to it.
+ *
+ * `st-rollback` is deliberately **not** in this list: the checkpoint / rollback
+ * feature was removed in favour of a third-party plugin, so its skill and its
+ * commands are gone. Anything a skill body references must still exist.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -15,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SKILLS = join(ROOT, 'preset', 'skills')
 const PRESET = join(ROOT, 'preset', 'agent.cordis.yml')
+const PRESET_DIR = join(ROOT, 'preset')
 const SOURCES = join(ROOT, 'preset', 'skill-sources.json')
 
 const EXPECTED = [
@@ -24,6 +29,7 @@ const EXPECTED = [
   'implement', 'implement-spec', 'code-review', 'handoff',
   'st-plan-loop', 'st-verify-loop', 'st-unstick', 'st-review-loop',
   'st-ledger', 'st-context-reset', 'st-ready',
+  'st-spec-freshness', 'st-bug-triage', 'st-worktree',
 ]
 
 const failures = []
@@ -111,14 +117,52 @@ for (const dir of dirs) {
 }
 
 // ---- cross references we own ----
+// A `/wf-*` or `/st-*` gesture in a skill body is an instruction the model will
+// follow, so it must name something that exists. Two things can exist: a skill
+// (loaded through the skill tool) and a **command** (registered by a preset row
+// and executed by the user). They are different surfaces, so the command names
+// are read out of the rows that register them rather than being assumed absent:
+// an allowlist that cannot be checked would hide a typo just as well as it hides
+// a legitimate command.
+const COMMAND_ROW_FILES = ['commands.mjs', 'task-board.mjs']
+const registeredCommands = new Set()
+for (const file of COMMAND_ROW_FILES) {
+  const path = join(PRESET_DIR, file)
+  if (!existsSync(path)) continue
+  const text = readFileSync(path, 'utf8')
+  for (const match of text.matchAll(/^[ \t]*name:[ \t]*'(wf-[a-z0-9-]+)'/gm)) registeredCommands.add(match[1])
+  for (const match of text.matchAll(/^[ \t]*command:[ \t]*'(wf-[a-z0-9-]+)'/gm)) registeredCommands.add(match[1])
+  for (const match of text.matchAll(/\{[ \t]*command:[ \t]*'(wf-[a-z0-9-]+)'/g)) registeredCommands.add(match[1])
+}
+if (registeredCommands.size === 0) {
+  fail('读不到任何 /wf-* 命令名', '技能正文会引用命令，命令名必须能从注册行里读出来')
+}
+
 const referenced = new Set()
 for (const dir of dirs) {
   const file = join(SKILLS, dir, 'SKILL.md')
   if (!existsSync(file)) continue
   const text = readFileSync(file, 'utf8')
   for (const match of text.matchAll(/[`\s(]\/((?:wf|st)-[a-z0-9][a-z0-9-]*)/g)) {
-    referenced.add(match[1])
-    if (!byName.has(match[1])) fail(`preset/skills/${dir}/SKILL.md 引用了不存在的技能 /${match[1]}`)
+    const name = match[1]
+    referenced.add(name)
+    if (byName.has(name)) continue
+    if (registeredCommands.has(name)) continue
+    fail(`preset/skills/${dir}/SKILL.md 引用了不存在的技能或命令 /${name}`, '技能要么随包，命令要么在预设行里注册')
+  }
+  // A bare mention in backticks is an instruction too: the model will try to
+  // load it. 0.4.3 shipped `st-ready` telling the model to read `st-ship`,
+  // which is not in the pack, and the slash-gesture check above could not see
+  // it because the text never used a leading slash.
+  for (const match of text.matchAll(/`((?:wf|st)-[a-z0-9][a-z0-9-]*)`/g)) {
+    const name = match[1]
+    referenced.add(name)
+    if (byName.has(name)) continue
+    if (registeredCommands.has(name)) continue
+    fail(
+      `preset/skills/${dir}/SKILL.md 提到了不存在的技能或命令 \`${name}\``,
+      '要么把该技能随包，要么在预设行里注册该命令，要么改写这句话，不要让模型去加载不存在的东西',
+    )
   }
   if (text.includes('/setup-matt-pocock-skills')) {
     fail(`preset/skills/${dir}/SKILL.md 仍引用未随包的 /setup-matt-pocock-skills`)
@@ -161,7 +205,7 @@ notes.unshift(`  交叉引用：${referenced.size} 个自有 /wf-* /st-* 手势`
 for (const note of notes) console.log(note)
 
 if (failures.length === 0) {
-  console.log('✅ 技能目录校验通过：22 个技能、命名、描述长度、相对链接与来源记录一致')
+  console.log(`✅ 技能目录校验通过：${EXPECTED.length} 个技能、命名、描述长度、相对链接与来源记录一致`)
   process.exit(0)
 }
 console.error(`\n❌ 技能目录校验失败（${failures.length} 项）\n`)

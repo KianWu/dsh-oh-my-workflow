@@ -6,17 +6,39 @@
  * rule is violated it steers one short message back into the session. The
  * steering wakes the loop for one more step.
  *
+ * Rules, in priority order:
+ *  - `unstick`   — the same failing call repeated (`failStreak` times);
+ *  - `escalate`  — any failures repeated (`anyFailStreak` times), even when the
+ *                  commands differ: the model is cycling, not converging;
+ *  - `evidence`  — files changed and no successful verification proves them;
+ *  - `persist`   — context pressure is high and the long-task progress file is
+ *                  stale (advisory, only when a progress file exists);
+ *  - `pending`   — a work record still lists unfinished items (advisory, off
+ *                  unless the project opts in).
+ *
  * Deliberate limits:
  *  - at most `maxSteersPerTurn` steers per turn, and the second is worded more
  *    explicitly; a repeated hook with no new activity never spends a second;
+ *  - at most `maxSteersPerChain` steers between two human messages, so a goal
+ *    driver or a scheduled prompt cannot turn the guard into a loop;
  *  - pure documentation edits are exempt from the behavioral evidence rule;
  *  - failures are compared by tool + command/target + OPS error code, so two
  *    different errors do not count as "the same fix twice";
+ *  - host-observed workspace changes (`workspace/changes`) widen the mutation
+ *    facts beyond the known tool list, so a formatter or `git apply` is no
+ *    longer invisible;
  *  - every decision is derived from the session log, so resumed sessions behave
  *    the same way;
  *  - an exception inside the guard is logged once and never fails the turn.
  */
-import { snapshotSessionEvents, toolOutcomes, turnEvents } from './guard/events.mjs'
+import { isAbsolute, join } from 'node:path'
+
+import {
+  freshUserTurn,
+  snapshotSessionEvents,
+  toolOutcomes,
+  turnEventsAttributed,
+} from './guard/events.mjs'
 import {
   MUTATION_TOOLS,
   mutationFact,
@@ -28,6 +50,24 @@ import {
   verificationFact,
 } from './guard/evidence.mjs'
 import { failureSummary } from './guard/failures.mjs'
+import {
+  observedMutationFacts,
+  observedSummary,
+  unobservedByTools,
+} from './guard/observed.mjs'
+import {
+  advanceChain,
+  recordChainSteer,
+  wordingTier,
+} from './guard/loop.mjs'
+import {
+  pressureRatio,
+  progressFiles,
+  readPending,
+  staleProgress,
+} from './guard/workspace.mjs'
+import { guardState } from './guard/state.mjs'
+import { compactList, createTelemetry, resolveTelemetryFile } from './guard/telemetry.mjs'
 
 export const name = 'workflow-turn-guard'
 
@@ -39,15 +79,25 @@ const DEFAULTS = Object.freeze({
   enabled: true,
   evidence: true,
   unstick: true,
+  escalate: true,
+  observed: true,
+  persist: true,
+  pending: false,
+  telemetry: false,
   failStreak: 2,
+  anyFailStreak: 3,
   maxSteersPerTurn: 2,
-  includeSubagents: true,
-  evidenceScope: 'balanced',
+  maxSteersPerChain: 4,
+  pressureThreshold: 0.6,
   assumeOfficialShellSuccess: true,
+  evidenceScope: 'balanced',
+  includeSubagents: true,
   mutationTools: MUTATION_TOOLS,
   checkTools: SHELL_TOOLS,
   documentationSuffixes: DEFAULT_DOCUMENTATION_SUFFIXES,
   verifyCommands: [],
+  telemetryFile: '',
+  pendingFiles: [],
 })
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -63,6 +113,22 @@ function positiveInteger(config, key) {
   const value = config[key]
   if (value === undefined) return DEFAULTS[key]
   if (!Number.isInteger(value) || value < 1) throw new TypeError(`${name}: ${key} must be a positive integer`)
+  return value
+}
+
+function ratioOption(config, key) {
+  const value = config[key]
+  if (value === undefined) return DEFAULTS[key]
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
+    throw new TypeError(`${name}: ${key} must be a number in (0, 1]`)
+  }
+  return value
+}
+
+function stringOption(config, key) {
+  const value = config[key]
+  if (value === undefined) return DEFAULTS[key]
+  if (typeof value !== 'string') throw new TypeError(`${name}: ${key} must be a string`)
   return value
 }
 
@@ -97,8 +163,16 @@ export function normalizeOptions(raw = {}) {
     enabled: booleanOption(config, 'enabled'),
     evidence: booleanOption(config, 'evidence'),
     unstick: booleanOption(config, 'unstick'),
+    escalate: booleanOption(config, 'escalate'),
+    observed: booleanOption(config, 'observed'),
+    persist: booleanOption(config, 'persist'),
+    pending: booleanOption(config, 'pending'),
+    telemetry: booleanOption(config, 'telemetry'),
     failStreak: positiveInteger(config, 'failStreak'),
+    anyFailStreak: positiveInteger(config, 'anyFailStreak'),
     maxSteersPerTurn: positiveInteger(config, 'maxSteersPerTurn'),
+    maxSteersPerChain: positiveInteger(config, 'maxSteersPerChain'),
+    pressureThreshold: ratioOption(config, 'pressureThreshold'),
     includeSubagents: booleanOption(config, 'includeSubagents'),
     evidenceScope: enumOption(config, 'evidenceScope', ['balanced', 'strict'], DEFAULTS.evidenceScope),
     assumeOfficialShellSuccess: booleanOption(config, 'assumeOfficialShellSuccess'),
@@ -106,15 +180,54 @@ export function normalizeOptions(raw = {}) {
     checkTools,
     documentationSuffixes,
     verifyCommands: stringList(config, 'verifyCommands', []),
+    telemetryFile: stringOption(config, 'telemetryFile'),
+    pendingFiles: stringList(config, 'pendingFiles', []),
   }
 }
 
 /**
- * Pure turn analysis. Returns a rule (`allow` | `evidence` | `unstick`) plus
- * the facts behind it, so the host adapter stays thin and tests need no host.
+ * The option fields the client-support row reports as "what is in force".
+ *
+ * A projection, not the whole option object: the UI shows the caps and the
+ * rule switches, and nothing else crosses the wire. Kept here so the guard row
+ * and the reporting row cannot drift.
+ *
+ * @param options - normalized guard options.
+ * @returns a JSON-safe subset.
+ */
+export function guardOptionsSnapshot(options) {
+  const source = isRecord(options) ? options : {}
+  return {
+    enabled: source.enabled === true,
+    evidence: source.evidence === true,
+    unstick: source.unstick === true,
+    escalate: source.escalate === true,
+    observed: source.observed === true,
+    persist: source.persist === true,
+    pending: source.pending === true,
+    telemetry: source.telemetry === true,
+    failStreak: Number.isInteger(source.failStreak) ? source.failStreak : null,
+    anyFailStreak: Number.isInteger(source.anyFailStreak) ? source.anyFailStreak : null,
+    maxSteersPerTurn: Number.isInteger(source.maxSteersPerTurn) ? source.maxSteersPerTurn : null,
+    maxSteersPerChain: Number.isInteger(source.maxSteersPerChain) ? source.maxSteersPerChain : null,
+    pressureThreshold: typeof source.pressureThreshold === 'number' ? source.pressureThreshold : null,
+    evidenceScope: typeof source.evidenceScope === 'string' ? source.evidenceScope : null,
+  }
+}
+
+/**
+ * Pure turn analysis. Returns a rule (`allow` | `unstick` | `escalate` |
+ * `evidence`) plus the facts behind it, so the host adapter stays thin and
+ * tests need no host.
+ *
+ * @param outcomes - tool outcomes for the turn, in call order.
+ * @param options - normalized guard options plus `{ verification,
+ *   observedMutations }`; `observedMutations` are mutation facts produced by
+ *   `observedMutationFacts()` from the host's own change summary.
  */
 export function evaluateTurn(outcomes, options = {}) {
   const threshold = options.failStreak ?? DEFAULTS.failStreak
+  const anyThreshold = options.anyFailStreak ?? DEFAULTS.anyFailStreak
   const documentationSuffixes = options.documentationSuffixes ?? DEFAULT_DOCUMENTATION_SUFFIXES
   const verification = isRecord(options.verification) ? options.verification : { commands: [] }
   const list = Array.isArray(outcomes) ? outcomes : []
@@ -125,7 +238,12 @@ export function evaluateTurn(outcomes, options = {}) {
     if (fact !== null && fact.changed) mutations.push({ ...fact, index })
   }
 
-  const allMutatedFiles = [...new Set(mutations.flatMap(fact => fact.paths))]
+  const toolPaths = [...new Set(mutations.flatMap(fact => fact.paths))]
+  const observed = (Array.isArray(options.observedMutations) ? options.observedMutations : [])
+    .filter(fact => isRecord(fact) && fact.changed === true && Array.isArray(fact.paths))
+  const observedPaths = [...new Set(observed.flatMap(fact => fact.paths))]
+
+  const allMutatedFiles = [...new Set([...toolPaths, ...observedPaths])]
 
   const verifications = []
   for (let index = 0; index < list.length; index += 1) {
@@ -138,27 +256,35 @@ export function evaluateTurn(outcomes, options = {}) {
   const strong = verifications.filter(fact => fact.strong)
   const lastStrong = strong.length === 0 ? -1 : strong[strong.length - 1].index
 
-  const unproven = mutations.filter(fact => fact.index > lastStrong)
-  const unprovenFiles = [...new Set(unproven.flatMap(fact => fact.paths))]
-  const docOnly = unprovenFiles.length > 0 && onlyDocumentation(unprovenFiles, documentationSuffixes)
-
   const evidenceScope = options.evidenceScope === 'strict' ? 'strict' : 'balanced'
   // balanced: one strong verification after the *first* change of the turn is
   // enough; later small edits do not force another run. strict: the check must
-  // come after the *last* change.
-  const missingUnderScope = evidenceScope === 'strict'
-    ? lastMutation >= 0 && lastStrong < lastMutation
-    : lastMutation >= 0 && !(lastStrong > firstMutation)
+  // come after the *last* change. When the host observed changes that no known
+  // tool reported (a formatter, `git apply`, an MCP writer), the turn still
+  // owes one successful verification.
+  const observedOnly = mutations.length === 0 && observedPaths.length > 0
+  const missingUnderScope = mutations.length > 0
+    ? (evidenceScope === 'strict' ? lastStrong < lastMutation : !(lastStrong > firstMutation))
+    : observedOnly && strong.length === 0
+  const toolUnproven = mutations.filter(fact => fact.index > lastStrong)
+  const unprovenFiles = missingUnderScope
+    ? [...new Set([...toolUnproven.flatMap(fact => fact.paths), ...observedPaths])]
+    : []
+  const docOnly = unprovenFiles.length > 0 && onlyDocumentation(unprovenFiles, documentationSuffixes)
   const evidenceMissing = missingUnderScope && !docOnly
   const failures = failureSummary(list, threshold)
 
   let rule = 'allow'
   if (options.unstick !== false && failures.reached) rule = 'unstick'
+  else if (options.escalate !== false && failures.trailingFailures >= anyThreshold) rule = 'escalate'
   else if (options.evidence !== false && evidenceMissing) rule = 'evidence'
 
   return {
     rule,
     mutationCount: mutations.length,
+    observedFileCount: observedPaths.length,
+    observedFiles: observedPaths,
+    unobservedFiles: unobservedByTools({ files: observedPaths }, toolPaths),
     lastMutation,
     firstMutation,
     lastStrong,
@@ -170,10 +296,50 @@ export function evaluateTurn(outcomes, options = {}) {
     failureStreak: failures.streak,
     trailingFailures: failures.trailingFailures,
     failureSignature: failures.signature,
+    verifications: strong.map(fact => ({
+      command: fact.command ?? null,
+      exitCode: fact.exitCode ?? null,
+      reason: fact.reason,
+    })),
   }
 }
 
-function evidenceText(files, attempt = 1) {
+/**
+ * Advisory rules. They never override a hard rule; the adapter only reads them
+ * when `evaluateTurn` returned `allow`.
+ *
+ * @param input - `{ persist, pressure, pressureThreshold, progressFiles,
+ *   mutatedFiles, pending }`.
+ * @returns `Array<{ rule: 'persist' | 'pending', ... }>`, possibly empty.
+ */
+export function evaluateAdvisories(input = {}) {
+  const advisories = []
+
+  if (input.persist === true) {
+    const ratio = pressureRatio(input.pressure)
+    const threshold = input.pressureThreshold
+    const files = Array.isArray(input.progressFiles) ? input.progressFiles : []
+    if (ratio !== null && typeof threshold === 'number' && ratio >= threshold
+      && files.length > 0 && staleProgress(files, input.mutatedFiles)) {
+      advisories.push({ rule: 'persist', ratio, threshold, files })
+    }
+  }
+
+  const pending = input.pending
+  if (isRecord(pending) && Number.isInteger(pending.count) && pending.count > 0) {
+    advisories.push({ rule: 'pending', count: pending.count, files: Array.isArray(pending.files) ? pending.files : [] })
+  }
+
+  return advisories
+}
+
+function tierSuffix(tier) {
+  if (tier >= 3) return '这是连续多轮提醒：不要再靠换变体推进，把当前状态、已排除的前提和证据交回用户。'
+  if (tier === 2) return '这是同一轮第二次提醒。'
+  return ''
+}
+
+function evidenceText(files, tier = 1) {
   const where = files.length === 0
     ? '本轮修改了文件'
     : `本轮修改了 ${files.slice(0, 3).map(file => `\`${file}\``).join('、')}`
@@ -182,18 +348,52 @@ function evidenceText(files, attempt = 1) {
     '运行能证明改动的最小命令（测试、构建、类型检查或目标程序本身），把结果放进同一段汇报。',
     '如果当前环境确实无法验证，用一行说明未验证的范围和原因，然后正常收尾。',
   ]
-  if (attempt > 1) {
-    base.splice(1, 0, '这是同一轮第二次提醒：你又一次准备在没有证据的情况下结束。')
-  }
+  const suffix = tierSuffix(tier)
+  if (suffix !== '') base.push(suffix)
   return base.join('')
 }
 
-function unstickText(streak, attempt = 1) {
+function unstickText(streak, tier = 1) {
   const base = [
     `workflow 检查点 — 最后 ${streak} 次同类调用连续失败。`,
     '不要尝试同一修法的第三个变体。先指出这些尝试共同的前提，直接验证它，再换路径（st-unstick）。',
   ]
-  if (attempt > 1) base.push('这是同一轮第二次提醒。')
+  const suffix = tierSuffix(tier)
+  if (suffix !== '') base.push(suffix)
+  return base.join('')
+}
+
+function escalateText(trailing, tier = 1) {
+  const base = [
+    `workflow 检查点 — 最后 ${trailing} 次调用连续失败（不全是同一类）。`,
+    '这说明你在换命令而不是换前提：先停下，用一次只读诊断确认共同前提（st-unstick），或者把尝试、证据和卡点交回用户。',
+  ]
+  const suffix = tierSuffix(tier)
+  if (suffix !== '') base.push(suffix)
+  return base.join('')
+}
+
+function persistText(advisory, tier = 1) {
+  const percent = Math.round(advisory.ratio * 100)
+  const threshold = Math.round(advisory.threshold * 100)
+  const file = advisory.files[0]
+  const base = [
+    `workflow 检查点 — 上下文已用约 ${percent}%（阈值 ${threshold}%），但本轮没有更新进度文件。`,
+    `先把已验证的进展、证据和下一步写进 \`${file}\`，再继续；否则压缩或换会话会丢掉这些事实（st-context-reset）。`,
+  ]
+  const suffix = tierSuffix(tier)
+  if (suffix !== '') base.push(suffix)
+  return base.join('')
+}
+
+function pendingText(advisory, tier = 1) {
+  const file = advisory.files[0]
+  const base = [
+    `workflow 检查点 — 工作记录里还有 ${advisory.count} 项未完成${file === undefined ? '' : `（\`${file}\`）`}。`,
+    '要么做完，要么在最终回复开头列出未完成项与原因；不要让清单和汇报互相矛盾。',
+  ]
+  const suffix = tierSuffix(tier)
+  if (suffix !== '') base.push(suffix)
   return base.join('')
 }
 
@@ -211,18 +411,23 @@ export function apply(ctx, rawConfig = {}) {
 
   const projectConfigs = createProjectConfigCache()
 
-  const claimed = new Map()
-  const CLAIM_LIMIT = 200
-  const claim = (key, seen) => {
-    const entry = claimed.get(key)
-    if (entry !== undefined && (entry.count >= options.maxSteersPerTurn || seen <= entry.seen)) return 0
-    const count = (entry?.count ?? 0) + 1
-    claimed.set(key, { count, seen })
-    if (claimed.size > CLAIM_LIMIT) {
-      const oldest = claimed.keys().next().value
-      claimed.delete(oldest)
+  // Per-session state (ledger, steer chain, per-turn budget) lives in
+  // `./guard/state.mjs`, keyed by session id and shared with the `/wf-*`
+  // command row so `/wf-stop` can reset exactly what this row spends. A parent
+  // and its children stay independent because every key is a session id.
+  const sessionState = id => guardState.session(id)
+
+  const telemetries = new Map()
+  const MAX_SESSIONS = 16
+  const telemetryFor = (cwd, configuredFile) => {
+    const file = resolveTelemetryFile(configuredFile, cwd)
+    let writer = telemetries.get(file)
+    if (writer === undefined) {
+      writer = createTelemetry({ file, logger: ctx.logger })
+      telemetries.set(file, writer)
+      if (telemetries.size > MAX_SESSIONS) telemetries.delete(telemetries.keys().next().value)
     }
-    return count
+    return writer
   }
 
   let warned = false
@@ -244,9 +449,39 @@ export function apply(ctx, rawConfig = {}) {
       const depth = Number.isInteger(session.header?.delegationDepth) ? session.header.delegationDepth : 0
       if (!options.includeSubagents && depth > 0) return
 
-      const events = snapshotSessionEvents(session)
-      const current = turnEvents(events, turn)
-      if (current.length === 0) return
+      const state = sessionState(session.id)
+      // Report what is actually in force for this session, so the client
+      // support row never has to guess the caps it displays.
+      state.options = guardOptionsSnapshot(options)
+      // Incremental read when the host exposes a log offset; otherwise the
+      // whole log, which is the behaviour this guard has always had.
+      let events
+      let incremental = false
+      try {
+        incremental = state.ledger.advance(session)
+      } catch {
+        incremental = false
+      }
+      if (incremental && state.ledger.hasTurn(turn)) {
+        events = state.ledger.eventsForTurn(turn)
+      } else {
+        events = turnEventsAttributed(snapshotSessionEvents(session), turn)
+      }
+      state.ledger.prune(turn)
+      if (events.length === 0) return
+
+      const fresh = freshUserTurn(events, turn)
+      if (fresh) state.capNoted = false
+      // The chain is about to reset on a human message; the resolution record
+      // must still see the steers that were spent before this turn.
+      const steersBefore = state.chain.steers
+      const lastRuleBefore = state.chain.lastRule
+      const chain = advanceChain(state.chain, {
+        turn,
+        freshUserTurn: fresh,
+        maxSteersPerChain: options.maxSteersPerChain,
+      })
+      state.chain = chain.state
 
       const cwd = firstString(
         session.header?.cwd,
@@ -258,29 +493,150 @@ export function apply(ctx, rawConfig = {}) {
       const project = await projectConfigs.get(cwd)
       const verification = {
         commands: [...options.verifyCommands, ...(project.commands ?? [])],
+        probes: project.probes ?? [],
         documentationSuffixes: project.documentationSuffixes?.length > 0
           ? project.documentationSuffixes
           : options.documentationSuffixes,
         assumeOfficialShellSuccess: options.assumeOfficialShellSuccess,
       }
 
-      const analysis = evaluateTurn(toolOutcomes(current), { ...options, verification })
-      if (analysis.rule === 'allow') return
+      const outcomes = incremental && state.ledger.hasTurn(turn)
+        ? state.ledger.outcomesForTurn(turn)
+        : toolOutcomes(events)
 
-      const key = `${session.id}:${turn}`
-      const attempt = claim(key, current.length)
-      if (attempt === 0) return
+      // Host-observed changes: authoritative, tool-independent, and optional.
+      let observed = null
+      if (options.observed) {
+        const service = typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined
+        if (service !== undefined && typeof service.summary === 'function') {
+          observed = observedSummary(events, turn, seq => service.summary(session.id, seq))
+        }
+      }
 
-      const text = analysis.rule === 'unstick'
-        ? unstickText(analysis.failureStreak, attempt)
-        : evidenceText(analysis.unprovenFiles, attempt)
+      const analysis = evaluateTurn(outcomes, {
+        ...options,
+        verification,
+        observedMutations: observedMutationFacts(observed),
+      })
+
+      const telemetryEnabled = project.telemetry ?? options.telemetry
+      const telemetry = telemetryEnabled ? telemetryFor(cwd, project.telemetryFile ?? options.telemetryFile) : null
+
+      let advisory = null
+      if (analysis.rule === 'allow') {
+        const persistEnabled = options.persist
+        const pendingEnabled = project.pending ?? options.pending
+        if (persistEnabled || pendingEnabled) {
+          const pressure = persistEnabled && typeof ctx.get === 'function'
+            ? ctx.get('tokenMeter')?.contextPressure?.(session)
+            : undefined
+          const files = persistEnabled ? await progressFiles(cwd) : []
+          const configured = project.pendingFiles?.length > 0
+            ? project.pendingFiles
+              .map(file => (isAbsolute(file) ? file : (cwd === '' ? null : join(cwd, file))))
+              .filter(file => file !== null)
+            : files
+          const pending = pendingEnabled ? await readPending(configured) : null
+          const advisories = evaluateAdvisories({
+            persist: persistEnabled,
+            pressure,
+            pressureThreshold: options.pressureThreshold,
+            progressFiles: files,
+            mutatedFiles: analysis.mutatedFiles,
+            pending,
+          })
+          advisory = advisories[0] ?? null
+        }
+      }
+
+      const rule = analysis.rule === 'allow' ? (advisory?.rule ?? 'allow') : analysis.rule
+      const turnKey = `${session.id}:${turn}`
+
+      const record = decision => {
+        if (telemetry === null) return
+        telemetry.record({
+          type: 'decision',
+          sessionId: session.id,
+          turn,
+          cwd,
+          rule,
+          decision,
+          freshUserTurn: fresh,
+          chain: chain.chain,
+          chainCapped: chain.capped,
+          mutationCount: analysis.mutationCount,
+          mutatedFiles: compactList(analysis.mutatedFiles),
+          unprovenFiles: compactList(analysis.unprovenFiles),
+          observed: observed === null ? null : {
+            files: compactList(observed.files),
+            total: observed.total,
+            added: observed.added,
+            deleted: observed.deleted,
+            unseenByTools: compactList(analysis.unobservedFiles),
+          },
+          verifications: analysis.verifications.slice(-3),
+          failureStreak: analysis.failureStreak,
+          trailingFailures: analysis.trailingFailures,
+          evidenceScope: analysis.evidenceScope,
+          incremental,
+        })
+      }
+
+      if (rule === 'allow') {
+        // A chain that ends in a clean turn is the measurement that matters:
+        // did the steers actually change the outcome?
+        if (telemetry !== null && steersBefore > 0) {
+          telemetry.record({
+            type: 'resolved',
+            sessionId: session.id,
+            turn,
+            chain: steersBefore,
+            lastRule: lastRuleBefore,
+            resolvedBy: fresh ? 'human-message' : 'continuation',
+          })
+        }
+        record('allow')
+        return
+      }
+
+      if (!chain.allowed) {
+        if (state.capNoted !== true) {
+          state.capNoted = true
+          try {
+            ctx.logger?.info?.(`${name}: steer chain capped for session ${session.id}; the guard stops nudging until the user returns`)
+          } catch {
+            // A logger that throws must not decide a turn.
+          }
+        }
+        record('chain-cap')
+        return
+      }
+
+      const attempt = guardState.claim(session.id, `${turnKey}:${rule}`, turnKey, events.length, options.maxSteersPerTurn)
+      if (attempt === 0) {
+        record('budget')
+        return
+      }
+
+      const tier = wordingTier({ attempt, chain: chain.chain })
+      const text = rule === 'unstick'
+        ? unstickText(analysis.failureStreak, tier)
+        : rule === 'escalate'
+          ? escalateText(analysis.trailingFailures, tier)
+          : rule === 'evidence'
+            ? evidenceText(analysis.unprovenFiles, tier)
+            : rule === 'persist'
+              ? persistText(advisory, tier)
+              : pendingText(advisory, tier)
 
       agent.steer({
-        id: `${SOURCE_KIND}-${session.id}-${turn}-${attempt}`,
+        id: `${SOURCE_KIND}-${session.id}-${turn}-${rule}-${attempt}`,
         role: 'user',
         content: [{ type: 'text', text }],
         source: { kind: SOURCE_KIND },
       })
+      state.chain = recordChainSteer(state.chain, rule)
+      record('steer')
     } catch (error) {
       warnOnce(`${name}: turn check failed, leaving the turn to close: ${String((error && error.message) || error)}`)
     }

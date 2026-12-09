@@ -151,4 +151,62 @@ check('plan mode asks for one recommendation, not a survey', () => {
   assert.match(persona, /describe the pattern once/)
 })
 
+// ---- 0.5.0: mechanisms that used to be prose only ----
+
+check('deep tier moves clarification into host plan mode', () => {
+  assert.match(route, /plan mode/)
+  assert.match(route, /exit_plan_mode/)
+  assert.match(persona, /plan mode/)
+  assert.match(persona, /exit_plan_mode/)
+})
+
+check('parallel mutating subagents isolate in worktrees', () => {
+  assert.match(route, /worktree/)
+  assert.match(persona, /worktree/)
+  assert.match(route, /只让一个子代理动文件/)
+})
+
+check('long tasks recall prior sessions before re-deriving', () => {
+  assert.match(route, /session_search/)
+  assert.match(persona, /session_search/)
+})
+
+check('behavior pins fresh evidence and a single continuation loop', () => {
+  assert.match(behavior, /证据与续跑/)
+  assert.match(behavior, /本轮最后一次改动之后/)
+  assert.match(behavior, /只有一个续跑机制/)
+})
+
+check('compaction checkpoint carries workflow state and evidence freshness', () => {
+  assert.match(compaction, /工作流状态/)
+  assert.match(compaction, /证据有时效/)
+  assert.match(compaction, /PROGRESS-<task-slug>\.md/)
+})
+
+check('st-ready no longer depends on a skill the pack does not ship', () => {
+  const ready = read('preset/skills/st-ready/SKILL.md')
+  assert.doesNotMatch(ready, /st-ship/)
+  assert.match(ready, /explicit request/)
+  assert.match(ready, /Ready/)
+})
+
+check('the decision ledger lives under .agent/workflow', () => {
+  const ledger = read('preset/skills/st-ledger/SKILL.md')
+  assert.match(ledger, /\.agent\/workflow\/ledger-<task-slug>\.tsv/)
+  assert.doesNotMatch(ledger, /`\.st-ledger\.tsv`/)
+})
+
+check('verify loop matches the guard: foreground command, probes registered', () => {
+  const verify = read('preset/skills/st-verify-loop/SKILL.md')
+  assert.match(verify, /foreground/)
+  assert.match(verify, /probes/)
+  assert.match(verify, /verify\.json/)
+})
+
+check('project init prefers the deterministic command', () => {
+  const init = read('preset/skills/wf-project-init/SKILL.md')
+  assert.match(init, /dsh-oh-my-workflow init/)
+  assert.match(init, /init-project\.mjs/)
+})
+
 console.log(`\n${passed} checks passed`)

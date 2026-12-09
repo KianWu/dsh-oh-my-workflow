@@ -1,0 +1,250 @@
+{
+  "schema": 1,
+  "fixtures": [
+    {
+      "file": "one-session.jsonl",
+      "source": "D:/CodeFile/Agents/.tmp/one-session.jsonl",
+      "sourceBytes": 409075,
+      "sourceLines": 117,
+      "sourceBadLines": 0,
+      "view": "root-events",
+      "turns": "all",
+      "lines": 80,
+      "bytes": 79743,
+      "keptEvents": {
+        "step/end": 13,
+        "step/start": 13,
+        "tool/call": 24,
+        "tool/result": 24,
+        "turn/end": 1,
+        "turn/start": 1,
+        "user/message": 4
+      },
+      "sourceEvents": {
+        "agent/inbox/spliced": 2,
+        "approval/policy": 1,
+        "assistant/message": 13,
+        "job/registered": 6,
+        "job/settled": 6,
+        "request/context": 1,
+        "request/header": 1,
+        "sandbox/mode": 1,
+        "session": 1,
+        "session/title": 2,
+        "session/title-llm-request": 1,
+        "step/end": 13,
+        "step/start": 13,
+        "subagent/descriptor": 1,
+        "system/message": 1,
+        "tool/call": 24,
+        "tool/result": 24,
+        "turn/end": 1,
+        "turn/start": 1,
+        "user/message": 4
+      },
+      "ptcSubCalls": 0,
+      "ptcSubCallsWithoutRootCall": 0,
+      "redactLiteralDigests": [
+        "0fe2dbc2c6c6",
+        "2ab9304bab36"
+      ],
+      "redactPrefixDigests": [
+        "c9b93d4df51b",
+        "f0af25ec290f"
+      ],
+      "redactions": {
+        "drive-root": 1,
+        "machine-literal": 96,
+        "user-home": 25,
+        "workspace-prefix": 114
+      },
+      "sensitive": {
+        "hard": {},
+        "soft": {
+          "env-var-name": 1,
+          "keyword-api-key": 1,
+          "keyword-authorization": 1
+        },
+        "literals": {},
+        "userHomes": 0,
+        "driveRoots": 0
+      },
+      "softNote": "软命中为环境变量名（apiKeyEnv / MAGPIE_GATEWAY_KEY）与正文里的裸关键字（authorization statements），已复核，不含凭证值",
+      "note": "真实 Workflow 子代理会话（acceptance C4，只读任务）：官方 read + OPS 工具，tool/result 带 meta.opsOutcome"
+    },
+    {
+      "file": "std-0-ptc-view.jsonl",
+      "source": "D:/CodeFile/Agents/.tmp/std-0.jsonl",
+      "sourceBytes": 37800839,
+      "sourceLines": 6739,
+      "sourceBadLines": 0,
+      "view": "ptc-view",
+      "turns": [
+        5,
+        6,
+        10
+      ],
+      "lines": 314,
+      "bytes": 173974,
+      "keptEvents": {
+        "step/end": 60,
+        "step/start": 60,
+        "tool/call": 88,
+        "tool/result": 88,
+        "turn/end": 3,
+        "turn/start": 3,
+        "user/message": 9,
+        "workspace/changes": 3
+      },
+      "sourceEvents": {
+        "agent-preset/selected": 1,
+        "agent/inbox/spliced": 40,
+        "approval/asked": 11,
+        "approval/decided": 11,
+        "approval/policy": 1,
+        "assistant/attempt": 1,
+        "assistant/message": 585,
+        "compaction/end": 2,
+        "compaction/prune": 63,
+        "compaction/start": 2,
+        "compaction/summary": 2,
+        "job/registered": 454,
+        "job/settled": 454,
+        "model/selection": 11,
+        "permission/preset": 1,
+        "request/context": 1,
+        "request/header": 15,
+        "sandbox/mode": 1,
+        "session": 1,
+        "session/end-seed": 1,
+        "session/title": 1,
+        "session/title-llm-request": 11,
+        "step/end": 586,
+        "step/start": 586,
+        "subagent/catalog": 5,
+        "system/message": 7,
+        "tool/call": 577,
+        "tool/ptc-dispatch": 1291,
+        "tool/ptc-dispatch-start": 1291,
+        "tool/result": 640,
+        "turn/end": 10,
+        "turn/start": 10,
+        "user/message": 59,
+        "workspace/changes": 7
+      },
+      "ptcSubCalls": 1291,
+      "ptcSubCallsWithoutRootCall": 0,
+      "redactLiteralDigests": [
+        "0fe2dbc2c6c6",
+        "2ab9304bab36"
+      ],
+      "redactPrefixDigests": [
+        "c9b93d4df51b",
+        "af61b92f61fa",
+        "22ed0588e00f"
+      ],
+      "redactions": {
+        "drive-root": 2,
+        "machine-literal": 14,
+        "workspace-prefix": 71
+      },
+      "sensitive": {
+        "hard": {},
+        "soft": {
+          "keyword-authorization": 1
+        },
+        "literals": {},
+        "userHomes": 0,
+        "driveRoots": 0
+      },
+      "softNote": "软命中为环境变量名（apiKeyEnv / MAGPIE_GATEWAY_KEY）与正文里的裸关键字（authorization statements），已复核，不含凭证值",
+      "note": "派生视图：把 tool/ptc-dispatch 改写成 tool/call + tool/result 并丢掉根层 run_code；守卫在生产里不读这些事件，本视图只用于量化盲区"
+    },
+    {
+      "file": "std-0.jsonl",
+      "source": "D:/CodeFile/Agents/.tmp/std-0.jsonl",
+      "sourceBytes": 37800839,
+      "sourceLines": 6739,
+      "sourceBadLines": 0,
+      "view": "root-events",
+      "turns": [
+        5,
+        6,
+        10
+      ],
+      "lines": 252,
+      "bytes": 174015,
+      "keptEvents": {
+        "step/end": 60,
+        "step/start": 60,
+        "tool/call": 57,
+        "tool/result": 57,
+        "turn/end": 3,
+        "turn/start": 3,
+        "user/message": 9,
+        "workspace/changes": 3
+      },
+      "sourceEvents": {
+        "agent-preset/selected": 1,
+        "agent/inbox/spliced": 40,
+        "approval/asked": 11,
+        "approval/decided": 11,
+        "approval/policy": 1,
+        "assistant/attempt": 1,
+        "assistant/message": 585,
+        "compaction/end": 2,
+        "compaction/prune": 63,
+        "compaction/start": 2,
+        "compaction/summary": 2,
+        "job/registered": 454,
+        "job/settled": 454,
+        "model/selection": 11,
+        "permission/preset": 1,
+        "request/context": 1,
+        "request/header": 15,
+        "sandbox/mode": 1,
+        "session": 1,
+        "session/end-seed": 1,
+        "session/title": 1,
+        "session/title-llm-request": 11,
+        "step/end": 586,
+        "step/start": 586,
+        "subagent/catalog": 5,
+        "system/message": 7,
+        "tool/call": 577,
+        "tool/ptc-dispatch": 1291,
+        "tool/ptc-dispatch-start": 1291,
+        "tool/result": 640,
+        "turn/end": 10,
+        "turn/start": 10,
+        "user/message": 59,
+        "workspace/changes": 7
+      },
+      "ptcSubCalls": 1291,
+      "ptcSubCallsWithoutRootCall": 0,
+      "redactLiteralDigests": [
+        "0fe2dbc2c6c6",
+        "2ab9304bab36"
+      ],
+      "redactPrefixDigests": [
+        "c9b93d4df51b",
+        "af61b92f61fa",
+        "22ed0588e00f"
+      ],
+      "redactions": {
+        "drive-root": 8,
+        "machine-literal": 14,
+        "workspace-prefix": 42
+      },
+      "sensitive": {
+        "hard": {},
+        "soft": {},
+        "literals": {},
+        "userHomes": 0,
+        "driveRoots": 0
+      },
+      "softNote": "软命中为环境变量名（apiKeyEnv / MAGPIE_GATEWAY_KEY）与正文里的裸关键字（authorization statements），已复核，不含凭证值",
+      "note": "真实会话（ptc 预设）第 5/6/10 轮，根层视图：根 tool/call 全部是 run_code，守卫在根路径上看不到任何改动或验证事实"
+    }
+  ]
+}

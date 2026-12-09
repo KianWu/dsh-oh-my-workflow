@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { ENTRY_PATH, initProject, renderEntryDocument, scanProject } from '../scripts/init-project.mjs'
+import { commandInit } from '../bin/oh-my-workflow.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const TEMP = mkdtempSync(join(tmpdir(), 'oh-my-workflow-project-init-'))
@@ -131,6 +132,32 @@ try {
     const skill = readFileSync(join(ROOT, 'preset', 'skills', 'wf-engineering', 'SKILL.md'), 'utf8')
     for (const phrase of ['复用优先', '解根因', '最小 diff', '明确边界', '清理孤儿', '同步文档', '证据汇报']) {
       assert.ok(skill.includes(phrase), `缺少 ${phrase}`)
+    }
+  })
+
+  check('CLI init 子命令：dry-run 不写盘、创建、已存在不覆盖', () => {
+    const dir = freshDir()
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'cli-demo', scripts: { test: 'vitest' } }))
+    const log = console.log
+    const error = console.error
+    console.log = () => {}
+    console.error = () => {}
+    try {
+      const options = { target: dir, dryRun: true, withWorkRecords: false, json: false }
+      assert.equal(commandInit(options), 0)
+      assert.equal(existsSync(join(dir, ENTRY_PATH)), false, 'dry-run 不得写盘')
+
+      assert.equal(commandInit({ ...options, dryRun: false }), 0)
+      assert.equal(existsSync(join(dir, ENTRY_PATH)), true)
+
+      const before = readFileSync(join(dir, ENTRY_PATH), 'utf8')
+      assert.equal(commandInit({ ...options, dryRun: false }), 0)
+      assert.equal(readFileSync(join(dir, ENTRY_PATH), 'utf8'), before, '已存在时不得覆盖')
+
+      assert.equal(commandInit({ ...options, target: join(TEMP, 'missing-dir') }), 1, '目标不存在时返回非零')
+    } finally {
+      console.log = log
+      console.error = error
     }
   })
 } finally {

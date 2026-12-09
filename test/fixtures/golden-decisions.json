@@ -1,0 +1,192 @@
+{
+  "schema": 1,
+  "note": "Guard decision baseline for the trimmed real session logs in test/fixtures/sessions/. Written only by scripts/golden-update.mjs; test/golden.test.mjs fails when a replay disagrees with it. observed is off: a log replay has no live workspaceChanges service.",
+  "guardOptions": {
+    "failStreak": 2,
+    "anyFailStreak": 3,
+    "evidenceScope": "balanced",
+    "assumeOfficialShellSuccess": true,
+    "documentationSuffixes": [
+      ".md",
+      ".mdx",
+      ".txt",
+      ".rst",
+      ".adoc"
+    ],
+    "observed": "off (observedMutations: [])"
+  },
+  "totals": {
+    "logs": 3,
+    "turns": 7,
+    "rules": {
+      "allow": 4,
+      "evidence": 3
+    },
+    "evidenceMissing": 3,
+    "documentationOnly": 0,
+    "turnsWithMutations": 3,
+    "mutations": 10,
+    "turnsWithVerifications": 0,
+    "verifications": 0,
+    "turnsWithFailures": 0,
+    "maxFailureStreak": 0,
+    "maxTrailingFailures": 0
+  },
+  "logs": {
+    "one-session.jsonl": [
+      {
+        "turn": 1,
+        "rule": "allow",
+        "outcomeCount": 24,
+        "mutationCount": 0,
+        "observedFileCount": 0,
+        "mutatedFiles": [],
+        "unprovenFiles": [],
+        "evidenceMissing": false,
+        "documentationOnly": false,
+        "firstMutation": -1,
+        "lastMutation": -1,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      }
+    ],
+    "std-0-ptc-view.jsonl": [
+      {
+        "turn": 5,
+        "rule": "evidence",
+        "outcomeCount": 66,
+        "mutationCount": 7,
+        "observedFileCount": 0,
+        "mutatedFiles": [
+          "godot-flight-simulator/_input_probe.gd",
+          "godot-flight-simulator/Scene/_input_probe.tscn"
+        ],
+        "unprovenFiles": [
+          "godot-flight-simulator/_input_probe.gd",
+          "godot-flight-simulator/Scene/_input_probe.tscn"
+        ],
+        "evidenceMissing": true,
+        "documentationOnly": false,
+        "firstMutation": 3,
+        "lastMutation": 53,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      },
+      {
+        "turn": 6,
+        "rule": "evidence",
+        "outcomeCount": 12,
+        "mutationCount": 1,
+        "observedFileCount": 0,
+        "mutatedFiles": [
+          "godot-flight-simulator/project.godot"
+        ],
+        "unprovenFiles": [
+          "godot-flight-simulator/project.godot"
+        ],
+        "evidenceMissing": true,
+        "documentationOnly": false,
+        "firstMutation": 10,
+        "lastMutation": 10,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      },
+      {
+        "turn": 10,
+        "rule": "evidence",
+        "outcomeCount": 10,
+        "mutationCount": 2,
+        "observedFileCount": 0,
+        "mutatedFiles": [
+          "«redacted:workspace-prefix»/godot-flight-simulator/_probe/probe.gd",
+          "«redacted:workspace-prefix»/godot-flight-simulator/_probe/probe.tscn"
+        ],
+        "unprovenFiles": [
+          "«redacted:workspace-prefix»/godot-flight-simulator/_probe/probe.gd",
+          "«redacted:workspace-prefix»/godot-flight-simulator/_probe/probe.tscn"
+        ],
+        "evidenceMissing": true,
+        "documentationOnly": false,
+        "firstMutation": 5,
+        "lastMutation": 6,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      }
+    ],
+    "std-0.jsonl": [
+      {
+        "turn": 5,
+        "rule": "allow",
+        "outcomeCount": 42,
+        "mutationCount": 0,
+        "observedFileCount": 0,
+        "mutatedFiles": [],
+        "unprovenFiles": [],
+        "evidenceMissing": false,
+        "documentationOnly": false,
+        "firstMutation": -1,
+        "lastMutation": -1,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      },
+      {
+        "turn": 6,
+        "rule": "allow",
+        "outcomeCount": 5,
+        "mutationCount": 0,
+        "observedFileCount": 0,
+        "mutatedFiles": [],
+        "unprovenFiles": [],
+        "evidenceMissing": false,
+        "documentationOnly": false,
+        "firstMutation": -1,
+        "lastMutation": -1,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      },
+      {
+        "turn": 10,
+        "rule": "allow",
+        "outcomeCount": 10,
+        "mutationCount": 0,
+        "observedFileCount": 0,
+        "mutatedFiles": [],
+        "unprovenFiles": [],
+        "evidenceMissing": false,
+        "documentationOnly": false,
+        "firstMutation": -1,
+        "lastMutation": -1,
+        "lastStrong": -1,
+        "evidenceScope": "balanced",
+        "failureStreak": 0,
+        "trailingFailures": 0,
+        "failureSignature": null,
+        "verifications": []
+      }
+    ]
+  }
+}

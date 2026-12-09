@@ -109,6 +109,72 @@ if (typeof main !== 'string' || main === '') {
   }
 }
 
+// ---- 5c. no duplicated object keys ----
+// `JSON.parse` silently keeps the LAST of two identical keys, so a duplicated
+// `scripts` entry passes every other check here and only bites in a stricter
+// consumer (npm, a bundler, a reviewer). The raw text is scanned instead: one
+// key set per object frame, keys collected while walking the document.
+function duplicateJsonKeys(text) {
+  const found = []
+  const frames = []
+  const endOfString = from => {
+    for (let index = from + 1; index < text.length; index += 1) {
+      if (text[index] === '\\') {
+        index += 1
+        continue
+      }
+      if (text[index] === '"') return index
+    }
+    throw new Error('JSON 字符串没有结束引号')
+  }
+  const childPath = frame => {
+    if (frame === undefined) return '$'
+    return frame.keys === null ? frame.path : `${frame.path}.${frame.currentKey ?? '?'}`
+  }
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (char === '"') {
+      const end = endOfString(index)
+      const frame = frames.at(-1)
+      if (frame !== undefined && frame.keys !== null && frame.expectKey) {
+        const key = text.slice(index + 1, end)
+        if (frame.keys.has(key)) found.push(`${frame.path}.${key}`)
+        frame.keys.add(key)
+        frame.currentKey = key
+        frame.expectKey = false
+      }
+      index = end
+      continue
+    }
+    if (char === '{' || char === '[') {
+      frames.push({
+        path: childPath(frames.at(-1)),
+        keys: char === '{' ? new Set() : null,
+        expectKey: char === '{',
+        currentKey: null,
+      })
+      continue
+    }
+    if (char === '}' || char === ']') {
+      frames.pop()
+      continue
+    }
+    if (char === ',') {
+      const frame = frames.at(-1)
+      if (frame !== undefined && frame.keys !== null) {
+        frame.expectKey = true
+        frame.currentKey = null
+      }
+    }
+  }
+  return found
+}
+
+const duplicatedKeys = duplicateJsonKeys(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+if (duplicatedKeys.length > 0) {
+  fail(`package.json 里有重复的对象键：${duplicatedKeys.join(', ')}`, 'JSON.parse 会静默保留最后一个，严格工具或 npm 校验可能报错；删掉多余的那一行')
+}
+
 if (failures.length > 0) {
   console.log(`\n❌ 清单校验失败 ${failures.length} 项：`)
   for (const failure of failures) console.log(`   - ${failure}`)

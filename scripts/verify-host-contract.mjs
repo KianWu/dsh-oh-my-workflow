@@ -185,6 +185,257 @@ check('compaction service name is `compaction`', () => {
   return 'ctx.compaction'
 })
 
+// ---- contracts the guard gained after 0.4.3 ----
+// Each of these is read optionally: a host that drops one must degrade to the
+// tool-list behaviour, never break a turn. The checks exist so that a silent
+// rename is caught here instead of showing up as "the guard stopped working".
+
+check('the session log exposes a ranged snapshot for incremental reads', () => {
+  const text = source('dsh-session', 'lib/index.js')
+  must(text, 'snapshotEvents(fromSeq', '带 fromSeq 的 snapshotEvents 签名')
+  return 'snapshotEvents(fromSeq, toSeqExclusive)'
+})
+
+check('`workspace/changes` is a known session event type', () => {
+  const text = source('dsh-session', 'lib/types/known-event-types.js')
+  must(text, "'workspace/changes'", 'workspace/changes 事件类型')
+  return 'dsh-session/lib/types/known-event-types.js'
+})
+
+check('the workspace-changes service answers summary(sessionId, seq)', () => {
+  const text = source('dsh-workspace-changes', 'lib/index.js')
+  must(text, 'summary(seq)', 'summary 方法')
+  must(text, 'ctx.provide("workspaceChanges"', 'workspaceChanges 的 service 名')
+  return 'ctx.get("workspaceChanges").summary(sessionId, seq)'
+})
+
+check('the token meter answers contextPressure(session)', () => {
+  const text = source('dsh-token-meter', 'lib/index.js')
+  must(text, 'contextPressure(', 'contextPressure 方法')
+  return 'ctx.get("tokenMeter").contextPressure(session)'
+})
+
+check('`user/message` carries the message source the chain reset reads', () => {
+  const text = source('dsh-agent-loop', 'lib/index.js')
+  must(text, '"user/message"', 'user/message 追加点')
+  must(text, 'this.session.append("user/message", message', 'inbox 消息按原样落日志（保留 source）')
+  return 'append("user/message", message)'
+})
+
+check('turn boundaries are logged, so turn-less events can be attributed', () => {
+  // `attributeTurns` inherits the last declared turn for events that carry no
+  // `data.turn` (`user/message`). That is only sound if the host logs the
+  // boundaries; without them a human message could be attributed to the
+  // previous turn and the chain would never reset.
+  const text = source('dsh-session', 'lib/types/known-event-types.js')
+  must(text, "'turn/start'", 'turn/start 事件类型')
+  must(text, "'turn/end'", 'turn/end 事件类型')
+  return 'turn/start + turn/end'
+})
+
+// ---- contracts the real-host smoke relies on ----
+// `scripts/host-smoke.mjs` creates its agent through the host's own creation
+// path (mounting the preset inside `setup`) and renders the prompt with the
+// host's own renderer. Both are private contracts: if the host renames or
+// reorders them the smoke fails with an opaque error — or, worse, silently
+// loses every `ops_*` tool — so pin the exact fragments here.
+
+check('agent creation runs `setup` before `agent/created` is announced', () => {
+  const text = source('dsh-agent-loop', 'lib/index.js')
+  must(text, 'setup: options.setup', 'createAgent / resume 透传 setup 回调')
+  const at = text.indexOf('async initializeAgent(')
+  if (at === -1) throw new Error('找不到 initializeAgent，宿主创建路径结构变了')
+  const body = text.slice(at, at + 8000)
+  const setupAt = body.indexOf('setup?.(agent.ctx, agent)')
+  const enterAt = body.indexOf('agents.enter(agent)')
+  const announceAt = body.indexOf('agents.announce(agent')
+  if (setupAt === -1) throw new Error('initializeAgent 里没有 setup?.(agent.ctx, agent) 调用')
+  if (enterAt === -1 || announceAt === -1) throw new Error('initializeAgent 里没有 agents.enter / agents.announce')
+  if (!(setupAt < enterAt && enterAt < announceAt)) {
+    throw new Error('setup 不再先于 agents.enter / agents.announce —— 预设会在 agent/created 之后才挂载，OPS 工具面会静默消失')
+  }
+  return 'setup -> enter -> announce（agent/created）'
+})
+
+check('the system-prompt package exports `renderPrompt`', () => {
+  const text = source('dsh-system-prompt', 'lib/index.js')
+  must(text, 'function renderPrompt(assembly)', 'renderPrompt 定义')
+  const exported = text.slice(text.lastIndexOf('export {'))
+  if (!/\brenderPrompt\b/.test(exported)) {
+    throw new Error('renderPrompt 不在导出列表里，冒烟脚本的 import 会失败')
+  }
+  return '@deepseek-ai/dsh-system-prompt/lib/index.js'
+})
+
+// ---- contracts `preset/commands.mjs` mirrors ----
+// The command row cannot import the host packages (they live inside app.asar),
+// so it re-implements two of their shapes. A silent change on the host side
+// would not throw — the commands would simply stop finding preset-layer skills
+// or inject a differently shaped block — so pin the exact fragments.
+
+check('the scope tag is the symbol `preset/commands.mjs` reads', () => {
+  const text = source('dsh-scope', 'lib/index.js')
+  must(text, 'Symbol("dsh.scope")', 'scope 标签符号')
+  must(text, 'function scopeOf(ctx)', 'scopeOf 定义')
+  if (!/function scopeOf\(ctx\) \{\s*return ctx\[kScope\];/.test(text)) {
+    throw new Error('scopeOf 不再是「读 ctx 上的 scope 标签」—— commands.mjs 的镜像读取会失效')
+  }
+  return 'Symbol("dsh.scope")'
+})
+
+check('the canonical skill rendering keeps the shape the command row mirrors', () => {
+  const text = source('dsh-skill', 'lib/index.js')
+  must(text, 'function renderSkillContent(skill)', 'renderSkillContent 定义')
+  for (const fragment of ['<skill_content name="${escapeAttr(skill.name)}">', '<skill_resources>', '<skill_instructions>', '</skill_content>']) {
+    must(text, fragment, `canonical 渲染片段 ${fragment}`)
+  }
+  return 'dsh-skill/lib/index.js'
+})
+
+// ---- contracts the guard's host-observed changes rely on ----
+// `turn-guard` with `observed: true` reads the host's own `workspace/changes`
+// summaries so writers outside the tool list still count as mutations. Pin the
+// service shape and where it is mounted; a silent host change here would make
+// the guard miss changes rather than throw.
+
+check('the workspaceChanges service still exposes summary and diff', () => {
+  const text = source('dsh-workspace-changes', 'lib/index.js')
+  must(text, 'ctx.provide("workspaceChanges"', 'workspaceChanges 的 provide 调用')
+  must(text, 'summary: (sessionId, seq) =>', 'summary(sessionId, seq) 的形状（守卫 observed 路径读它）')
+  must(text, 'diff: (sessionId, seq, index, signal) =>', 'diff(sessionId, seq, index, signal) 的形状')
+  return 'summary + diff'
+})
+
+check('the recorder is mounted by the web bundle, not by the base layer', () => {
+  const base = source('dsh-base', 'cordis.patch.yml')
+  const web = source('dsh-web-app', 'cordis.patch.yml')
+  if (base.includes('@deepseek-ai/dsh-workspace-changes')) {
+    throw new Error('base 层开始自带 workspace-changes：冒烟的 overlay 插入行与文档里的「base 没有它」结论都要重写')
+  }
+  must(web, '@deepseek-ai/dsh-workspace-changes', 'web bundle 里的 workspace-changes 行')
+  return 'base 没有，web-app 有（冒烟必须自己插入 overlay 行）'
+})
+
+// ---- C: the task board and parallel isolation -------------------------------
+
+check('agentTeams ships in the base layer', () => {
+  // Stage C's availability fact: the board needs no web bundle, which is why
+  // the smoke's base-only profile can exercise it for real.
+  const base = source('dsh-base', 'cordis.patch.yml')
+  must(base, '@deepseek-ai/dsh-agent-team', 'base 里的 agent-team 行')
+  must(base, '@deepseek-ai/dsh-tool-agent-team', 'base 里的 tool-agent-team 行')
+  const team = source('dsh-agent-team', 'lib/index.js')
+  must(team, 'super(ctx, "agentTeams")', 'agentTeams 服务名')
+  return 'base 声明 agent-team + tool-agent-team，服务名 agentTeams'
+})
+
+check('the Team task contract is the one the mapping targets', () => {
+  const team = source('dsh-agent-team', 'lib/index.js')
+  // createTask / updateTask / listTasks / getTask, and the compare-and-set rule.
+  for (const method of ['async createTask(', 'getTask(caller', 'listTasks(caller', 'async updateTask(']) {
+    must(team, method, `agentTeams.${method.trim()}`)
+  }
+  must(team, 'expectedRevision', 'updateTask 的 compare-and-set 字段')
+  // `ready` is the dependency-ready signal, and `writeScopeWarnings` the overlap
+  // warning — the two derived fields the board reports.
+  must(team, 'ready: task.status === "pending" && taskReady(state, task)', 'ready 的派生规则')
+  must(team, 'writeScopeWarnings: [...warnings]', 'writeScopeWarnings 字段')
+  // A task graph with a missing / self / cyclic blocker is rejected by the host,
+  // which is why the mapping defers a dependent instead of guessing an id.
+  for (const reason of ['cannot block itself', 'is missing or deleted', 'task dependency cycle']) {
+    must(team, reason, `任务图校验（${reason}）`)
+  }
+  // And the board refuses to work while the session has not enabled Team — the
+  // reason `/wf-board import` must require `on` first.
+  must(team, 'TEAM_DISABLED', 'TEAM_DISABLED 错误码')
+  must(team, 'enable Agent Teams for this Session before using the task board', '未启用时的拒绝文案')
+  return 'createTask/getTask/listTasks/updateTask + ready/writeScopeWarnings + 图校验 + TEAM_DISABLED'
+})
+
+check('only the root Session may change the Team selection', () => {
+  const team = source('dsh-agent-team', 'lib/index.js')
+  must(team, 'change Team mode from the root Session', '根会话限制文案')
+  must(team, 'TEAM_LEAD_REQUIRED', 'TEAM_LEAD_REQUIRED 错误码')
+  // A repeated identical selection must not append a duplicate event: that is
+  // what makes `/wf-board on` twice safe.
+  must(team, 'if (this.isEnabled(root) !== enabled) root.session.append("team/mode", { enabled })',
+    '同值不重复写 team/mode')
+  return 'root-only + 同值不重复写（/wf-board on 幂等）'
+})
+
+check('the Team tools are gated on the per-session selection', () => {
+  const tool = source('dsh-tool-agent-team', 'lib/index.js')
+  // Each of the four tools resolves availability per step, which is why a
+  // disabled session must not see them in the admitted tool surface.
+  const gated = (tool.match(/when: \(\{ agent \}\) => enabled\(agent\) \}/g) ?? []).length
+  if (gated !== 4) throw new Error(`team_task_* 的 when 闸门应有 4 个，实际 ${gated} 个`)
+  for (const name of ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']) {
+    must(tool, `name: "${name}"`, `工具 ${name}`)
+  }
+  return '4 个 team_task_* 工具各自按 isEnabled 闸门'
+})
+
+check('spawn_teammate does not exist in this host', () => {
+  // Stage C's fourth deliverable. It is a **conclusion with evidence**, not an
+  // assumption: the host removed it when Team switched to ordinary subagent
+  // tools, so no Team spawn path needs separate coverage (Team members are
+  // ordinary subagents). The client bundles still carry the string
+  // (tool-title and details-view tables), which is exactly what an earlier
+  // "it exists" reading was based on.
+  const tool = source('dsh-tool-agent-team', 'lib/index.js')
+  if (tool.includes('spawn_teammate')) {
+    throw new Error('tool-agent-team 里出现了 spawn_teammate：Team 的 spawn 路径需要重新评估')
+  }
+  must(tool, 'create teammates with a subagent tool', 'tool-agent-team 对旧配置键的拒绝文案')
+  // The upgrade guide is the documented reason, and it is shipped with the host.
+  const guide = source('dsh', 'docs/upgrade-guide/v0.2.1-rc.2/agent-team-subagents/guide.md')
+  must(guide, '`spawn_teammate` and the Team-scoped `send_message`, `list_agents`, and `interrupt_agent` are removed',
+    '移除 spawn_teammate 的升级说明')
+  must(guide, 'Replace `spawn_teammate({ name, description, prompt, context })` with `subagent({ description, prompt })`',
+    '迁移方式：改用 subagent')
+  // The only remaining hits are client UI strings; that is the evidence for
+  // "the name survives in the UI, not as a tool".
+  const clientTool = source('dsh-client-ui-tool', 'lib/client.js')
+  must(clientTool, 'spawn_teammate', '客户端 UI 仍保留该名字（这就是误判来源）')
+  return 'tool-agent-team 无该工具；宿主升级指南写明已移除；只有客户端 UI 字符串残留'
+})
+
+check('the worktree bundle is separate from the base layer and from the desktop profile', () => {
+  const base = source('dsh-base', 'cordis.patch.yml')
+  if (base.includes('dsh-experimental-worktree') || base.includes('dsh-experimental-tool-worktree')) {
+    throw new Error('base 层开始自带 worktree：冒烟的「缺席」断言与文档里的默认现实都要重写')
+  }
+  // Both packages exist in the host's node_modules, so the "present" state is
+  // reachable by an overlay — which is exactly how the smoke covers it.
+  const service = source('dsh-experimental-worktree', 'lib/index.js')
+  must(service, 'super(ctx, "worktrees")', 'worktrees 服务名')
+  for (const method of ['async create(agent', 'async restore(agent', 'cleanupOf(']) {
+    must(service, method, `worktrees.${method.trim()}`)
+  }
+  const tool = source('dsh-experimental-tool-worktree', 'lib/index.js')
+  must(tool, 'name: "create_worktree"', 'create_worktree 工具名')
+  if (tool.includes('list_worktrees') || tool.includes('remove_worktree')) {
+    throw new Error('宿主新增了 worktree 的 list/remove 工具：st-worktree 的收尾说明必须改写')
+  }
+  // The two parameters `st-worktree` names, and the no-fetch rule. Matched by
+  // shape rather than by exact indentation, so a reformat does not fail this.
+  if (!/\bname: \{\s*type: "string"/u.test(tool)) throw new Error('create_worktree 没有 name 参数')
+  if (!/\bfrom: \{\s*type: "string"/u.test(tool)) throw new Error('create_worktree 没有 from 参数（baseRef）')
+  must(tool, 'Defaults to HEAD; no fetch is performed', '不 fetch 的语义')
+  return 'base 没有；两个包都在宿主 node_modules 里；只有 create_worktree（无 list/remove）'
+})
+
+check('the worktree bundle patches itself in as a service row plus a tool row', () => {
+  // The smoke's second profile reproduces this row set by hand; if the bundle
+  // changes its composition the overlay there would silently test nothing.
+  const patch = source('dsh-experimental-tool-worktree', 'cordis.patch.yml')
+  must(patch, "- id: worktree", 'worktree 服务行')
+  must(patch, "name: '@deepseek-ai/dsh-experimental-worktree'", '服务包名')
+  must(patch, "- id: tool-worktree", 'tool-worktree 行')
+  must(patch, "name: '@deepseek-ai/dsh-experimental-tool-worktree'", '工具包名')
+  return 'overlay 需要插入的就是这两行（服务在前，工具在后）'
+})
+
 if (failures.length === 0) {
   console.log(`\n✅ 宿主契约校验通过（${passed} 项）：守卫依赖的事件、steer、事件日志与生命周期缺口仍在`)
   process.exit(0)

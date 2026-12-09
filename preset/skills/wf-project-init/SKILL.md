@@ -14,6 +14,7 @@ description: "初始化或补充 .agent/AGENTS.md 与 .agent/workflow 记录布�
 
 ## 初始化步骤
 
+0. **优先用确定性命令**：`dsh-oh-my-workflow init --target <项目根>`（等价于 `node <本包>/scripts/init-project.mjs --target <项目根>`；`--dry-run` 只预览，`--with-work-records` 顺带创建过程记录目录）。它只写扫描到的事实、未知标「待确认」、**绝不覆盖已有文件**。命令不可用时按下面 1–6 步手工完成，两者产出的结构必须一致。
 1. 扫描但不臆造：读取 `README`、`package.json` / `pyproject.toml` / `Cargo.toml` / `go.mod`、锁文件、构建配置、CI 配置、`.editorconfig`、现有规范文档和目录结构。
 2. 识别真实命令：安装、构建、测试、类型检查、运行、格式化。只写实际存在的脚本或配置；无法确认的写「待确认」。
 3. 识别架构事实：入口文件、核心模块、数据流、关键接口、扩展点。只写能从代码或文档观察到的事实。

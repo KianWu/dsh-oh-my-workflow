@@ -396,6 +396,42 @@
           "catalogDescription": "Workflow 三档路由与长任务分支。Use when starting a task or when size/risk is unclear."
         }
       ]
+    },
+    "st-spec-freshness": {
+      "source": "original",
+      "repository": null,
+      "license": "MIT",
+      "copyright": "Copyright (c) 2026 oh-my-workflow contributors",
+      "catalogDescription": "实现前检索既有规格/工单/ADR，产出冲突清单或无冲突声明。Use before implementing a spec or ticket.",
+      "localAdaptations": [
+        {
+          "note": "0.5.0 新增：检索根固定为 .agent/workflow/{specs,tickets,decisions,plans} 与 docs/{specs,adr}。"
+        }
+      ]
+    },
+    "st-bug-triage": {
+      "source": "original",
+      "repository": null,
+      "license": "MIT",
+      "copyright": "Copyright (c) 2026 oh-my-workflow contributors",
+      "catalogDescription": "bug 修复三态判定 verified/partial/failed，附证据与产出格式。Use when fixing a reported bug.",
+      "localAdaptations": [
+        {
+          "note": "0.5.0 新增：复用 preset/guard/evidence.mjs 的证据强度，判定表与 preset/guard/triage.mjs 一致。"
+        }
+      ]
+    },
+    "st-worktree": {
+      "source": "original",
+      "repository": null,
+      "license": "MIT",
+      "copyright": "Copyright (c) 2026 oh-my-workflow contributors",
+      "catalogDescription": "并行子代理的 git worktree 隔离：何时开、怎么用 create_worktree、怎么收尾。Use when several subagents will edit files in parallel.",
+      "localAdaptations": [
+        {
+          "note": "0.5.0 新增（阶段 C）：给 persona 里「会改文件的并行子任务各自在独立 git worktree 里做」一个可执行落点；含能力缺席时的四条降级路径。"
+        }
+      ]
     }
   }
 }

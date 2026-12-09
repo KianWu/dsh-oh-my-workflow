@@ -9,7 +9,7 @@ A long run forgets its own reasons. A short written ledger keeps the goal in vie
 
 ## Steps
 
-1. Create one TSV file, for example `.st-ledger.tsv`, with the header `ts	phase	decision	why	evidence	result`. Put the goal and done condition in the first row.
+1. Create one TSV file per task at `.agent/workflow/ledger-<task-slug>.tsv` (one task, one file — never reuse or overwrite another task's ledger), with the header `ts	phase	decision	why	evidence	result`. Put the goal and done condition in the first row. Keeping the file under `.agent/` also tells the turn guard that it is a work record, not a code change that owes a verification run.
 2. Before each step, re-read the goal row and the last ten rows. Check that the next step still serves the goal. If it does not, log the drift and correct course.
 3. After each real decision, append one row:
    - ts: ISO 8601 time.

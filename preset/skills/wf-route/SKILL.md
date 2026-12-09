@@ -39,6 +39,7 @@ description: "Workflow 三档路由与长任务分支。Use when starting a task
 - `subagent_fork`：继承当前对话，用于接续已有结论的后续分析或评审。
 - `workflow`：按脚本对大量文件 / 条目扇出（审计、迁移、批量验证）。
 - `list_agents` / `send_message`：查看、续接已存在的子代理。
+- 会改文件的并行子任务：宿主提供 worktree 工具时，每个子任务在独立 git worktree 里做，主线负责合并与验收；没有该能力时改成串行，或只让一个子代理动文件，避免互相覆盖。
 
 主线保留目标、关键决策、跨子任务集成与最终验收；子代理只回传结论、证据（命令 / 退出码 / 文件:行）和文件指针，不回传大段原始输出。简单任务不要硬拆。
 
@@ -57,6 +58,7 @@ description: "Workflow 三档路由与长任务分支。Use when starting a task
 - `st-context-reset`：为每个长任务维护专属的 `.agent/workflow/PROGRESS-<task-slug>.md`，新会话只读它继续；不同任务不共用、不覆盖。
 - `to-tickets` / `wayfinder`：拆成带阻塞边的工单或决策地图。
 - `handoff`：离开前压缩成交接文档。
+- 跨会话召回：接手一个已有长任务前，先用 `session_search` 查同仓库历史会话里这个任务的结论、证据与失败方案，再读 PROGRESS 文件；不要从零重新推导。
 
 快速档不创建计划、规格、工单、进度或交接文档。
 
@@ -73,6 +75,8 @@ description: "Workflow 三档路由与长任务分支。Use when starting a task
 ## 深入档的文档优先
 
 澄清/建模/追问（grilling、domain-modeling、codebase-design）完成后**不直接开始实现**：
+
+0. 澄清与建模阶段切宿主 plan mode：只读由宿主强制，写完用 exit_plan_mode 提交审批。这样「文档优先」是机制保证，而不是一句提示词约定。
 
 1. 把共识落成文档：规格写 `.agent/workflow/specs/`，计划写 `.agent/workflow/plans/`，重大决策写 `.agent/workflow/adr/`（落盘技能 to-spec / to-tickets / grill-with-docs 均为用户手动调用）。
 2. 向用户汇报文档位置与要点，**停在这里**。是否执行、何时执行、按什么顺序执行（implement / implement-spec / code-review）由用户决定。

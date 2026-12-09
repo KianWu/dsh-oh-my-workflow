@@ -17,6 +17,7 @@ import { existsSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { initProject } from '../scripts/init-project.mjs'
 import {
   FALLBACK_PRESET_ID,
   PACKAGE_NAME,
@@ -30,17 +31,21 @@ import {
   resolveDshHome,
 } from '../preset/lifecycle.mjs'
 
-const USAGE = `dsh-oh-my-workflow — 安装生命周期命令
+const USAGE = `dsh-oh-my-workflow — 安装生命周期与项目入口命令
 
 用法：
   dsh-oh-my-workflow status                    查看每个 profile 的安装状态与默认预设指针
   dsh-oh-my-workflow doctor [--fix] [--dry-run]  体检；--fix 修复可修项
   dsh-oh-my-workflow uninstall [--dry-run] [--yes]
                                          优雅卸载：先收指针，再删 bundle/依赖/目录
+  dsh-oh-my-workflow init [--target <目录>] [--dry-run] [--with-work-records]
+                                         生成 .agent/AGENTS.md 初稿（已存在则不覆盖）
 
 选项：
   --home <路径>       DSH home（默认 $DSH_HOME 或 ~/.dsh）
   --profile <名字>    只处理指定 profile（默认全部）
+  --target <目录>     init 的目标项目根（默认当前目录）
+  --with-work-records init 时一并创建 .agent/workflow/ 过程记录布局
   --dry-run           只报告，不写盘
   --json              输出 JSON
   -h, --help          显示本说明
@@ -56,6 +61,8 @@ function parseArgs(argv) {
     yes: false,
     home: null,
     profile: null,
+    target: null,
+    withWorkRecords: false,
     help: false,
   }
   const rest = [...argv]
@@ -68,6 +75,8 @@ function parseArgs(argv) {
     else if (arg === '--yes' || arg === '-y') options.yes = true
     else if (arg === '--home') options.home = rest.shift() ?? null
     else if (arg === '--profile') options.profile = rest.shift() ?? null
+    else if (arg === '--target') options.target = rest.shift() ?? null
+    else if (arg === '--with-work-records') options.withWorkRecords = true
     else if (!arg.startsWith('-')) options.command = arg
     else {
       console.error(`未知选项：${arg}`)
@@ -302,6 +311,39 @@ function commandUninstall(home, profiles, options) {
   return 0
 }
 
+/**
+ * Deterministic project-entry initialization.
+ *
+ * The `wf-project-init` skill describes what to do; this command does the part
+ * that must never drift: scan only observable facts, render the fixed
+ * sections, never overwrite an existing `.agent/AGENTS.md`, and mark every
+ * unknown as 「待确认」. A model that has the command should not re-implement
+ * the scan by hand.
+ */
+function commandInit(options) {
+  const target = options.target ?? '.'
+  try {
+    const result = initProject(target, {
+      dryRun: options.dryRun,
+      withWorkRecords: options.withWorkRecords,
+    })
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2))
+    } else if (result.status === 'exists') {
+      console.log(`已存在，未覆盖：${result.path}`)
+    } else if (result.status === 'would-create') {
+      console.log(`将创建（dry-run）：${result.path}`)
+    } else {
+      console.log(`已创建：${result.path}`)
+      console.log('请人工补充标为「（待确认）」的章节；脚本只写扫描到的事实。')
+    }
+    return 0
+  } catch (error) {
+    console.error(`❌ ${error instanceof Error ? error.message : String(error)}`)
+    return 1
+  }
+}
+
 const isMain = process.argv[1] !== undefined
   && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 
@@ -311,6 +353,9 @@ if (isMain) {
     console.log(USAGE)
     process.exit(0)
   }
+  // `init` works on a project directory and needs no DSH home or profile.
+  if (options.command === 'init') process.exit(commandInit(options))
+
   const home = options.home ?? resolveDshHome()
   const profiles = selectProfiles(home, options.profile)
 
@@ -324,4 +369,4 @@ if (isMain) {
   }
 }
 
-export { commandStatus, commandDoctor, commandUninstall, parseArgs, selectProfiles }
+export { commandStatus, commandDoctor, commandUninstall, commandInit, parseArgs, selectProfiles }

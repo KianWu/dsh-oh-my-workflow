@@ -149,6 +149,9 @@ function mentionsAny(command, files) {
 /**
  * Classify a command's strength. `config.commands` are project-specific strong
  * commands from `.agent/workflow/verify.json`; they match by substring.
+ * `config.probes` are the same for a foreground request against a server that
+ * has to run in the background: the server itself can never be evidence (it
+ * never exits), but a completed foreground probe against it can.
  */
 export function classifyVerificationCommand(command, config = {}, mutatedFiles = []) {
   if (typeof command !== 'string' || command.trim() === '') {
@@ -157,6 +160,10 @@ export function classifyVerificationCommand(command, config = {}, mutatedFiles =
   const configured = Array.isArray(config.commands) ? config.commands : []
   if (configured.some(item => typeof item === 'string' && item.trim() !== '' && command.includes(item))) {
     return { strong: true, reason: 'configured-command' }
+  }
+  const probes = Array.isArray(config.probes) ? config.probes : []
+  if (probes.some(item => typeof item === 'string' && item.trim() !== '' && command.includes(item))) {
+    return { strong: true, reason: 'configured-probe' }
   }
   if (PROJECT_CHECK_PATTERNS.some(pattern => pattern.test(command))) {
     return { strong: true, reason: 'project-check' }
@@ -179,7 +186,20 @@ export function verificationFact(outcome, config = {}, mutatedFiles = []) {
   return { ...process, ...classification }
 }
 
-const EMPTY_PROJECT_CONFIG = Object.freeze({ commands: [], documentationSuffixes: [], source: null })
+const EMPTY_PROJECT_CONFIG = Object.freeze({
+  commands: [],
+  probes: [],
+  documentationSuffixes: [],
+  pending: undefined,
+  pendingFiles: [],
+  telemetry: undefined,
+  telemetryFile: undefined,
+  source: null,
+})
+
+const stringListOf = value => (Array.isArray(value)
+  ? value.filter(item => typeof item === 'string' && item.trim() !== '')
+  : [])
 
 /** Load project-specific strong verification commands; never throws. */
 export async function loadProjectVerificationConfig(cwd) {
@@ -190,14 +210,24 @@ export async function loadProjectVerificationConfig(cwd) {
       const parsed = JSON.parse(raw)
       if (!isRecord(parsed)) continue
       const commands = Array.isArray(parsed.commands)
-        ? parsed.commands.filter(item => typeof item === 'string' && item.trim() !== '')
+        ? stringListOf(parsed.commands)
         : Array.isArray(parsed.verifyCommands)
-          ? parsed.verifyCommands.filter(item => typeof item === 'string' && item.trim() !== '')
+          ? stringListOf(parsed.verifyCommands)
           : []
-      const documentationSuffixes = Array.isArray(parsed.documentationSuffixes)
-        ? parsed.documentationSuffixes.filter(item => typeof item === 'string' && item.trim() !== '')
-        : []
-      return { commands, documentationSuffixes, source: name }
+      const probes = stringListOf(parsed.probes)
+      const documentationSuffixes = stringListOf(parsed.documentationSuffixes)
+      return {
+        commands,
+        probes,
+        documentationSuffixes,
+        pending: typeof parsed.pending === 'boolean' ? parsed.pending : undefined,
+        pendingFiles: stringListOf(parsed.pendingFiles),
+        telemetry: typeof parsed.telemetry === 'boolean' ? parsed.telemetry : undefined,
+        telemetryFile: typeof parsed.telemetryFile === 'string' && parsed.telemetryFile.trim() !== ''
+          ? parsed.telemetryFile.trim()
+          : undefined,
+        source: name,
+      }
     } catch {
       // Missing or malformed project config is not a turn failure; the next
       // candidate or the built-in patterns still apply.
