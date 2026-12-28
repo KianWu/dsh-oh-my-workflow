@@ -1,6 +1,6 @@
 /**
  * Project-side facts the guard reads around a turn: context pressure, the
- * long-task progress files, and unfinished checklist items.
+ * work records used for pending items, and unfinished checklist items.
  *
  * Everything here is advisory input to a steer, never a gate: a missing file,
  * an unreadable directory or a host without a token meter must leave the turn
@@ -15,6 +15,9 @@ const isRecord = value => value !== null && typeof value === 'object' && !Array.
 
 /** Directory that holds the workflow work records, relative to the project. */
 export const WORK_RECORDS_DIR = join('.agent', 'workflow')
+
+/** Default fraction of the context window that triggers a handoff reminder. */
+export const DEFAULT_HANDOFF_THRESHOLD = 0.5
 
 /**
  * Fraction of the context window in use, or `null` when the host cannot say.
@@ -58,18 +61,6 @@ export async function progressFiles(cwd) {
 /** Basename of a path, lowercased and separator-normalized. */
 function baseName(path) {
   return String(path).replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? ''
-}
-
-/**
- * True when none of this turn's mutated paths is one of the progress files.
- *
- * @param files - progress file paths.
- * @param mutatedFiles - paths the turn changed.
- */
-export function staleProgress(files, mutatedFiles) {
-  if (!Array.isArray(files) || files.length === 0) return false
-  const touched = new Set((Array.isArray(mutatedFiles) ? mutatedFiles : []).map(baseName))
-  return !files.some(file => touched.has(baseName(file)))
 }
 
 /**

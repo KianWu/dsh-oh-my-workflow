@@ -19,11 +19,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const CANDIDATES = [
   process.env.DSH_ROOT,
-  join(ROOT, '..', '.tmp', 'dsh-asar', 'dsh'),
+  join(ROOT, '..', '.tmp', 'dsh-asar-0.4.0-rc.1', 'dsh'),
   'E:/Profession/DeepSeekHarness/resources/app.asar.unpacked/dsh',
 ].filter(candidate => typeof candidate === 'string' && candidate !== '')
 
-const hostRoot = CANDIDATES.find(candidate => existsSync(join(candidate, 'node_modules', '@deepseek-ai')))
+const isDsh04 = candidate => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'))
+    return typeof pkg.version === 'string' && pkg.version.startsWith('0.4.')
+  } catch { return false }
+}
+if (process.env.DSH_ROOT && existsSync(join(process.env.DSH_ROOT, 'package.json')) && !isDsh04(process.env.DSH_ROOT)) {
+  console.error(`DSH_ROOT 指向的不是 DSH 0.4.x：${process.env.DSH_ROOT}；拒绝用旧版宿主校验 0.7.0`)
+  process.exit(1)
+}
+const hostRoot = CANDIDATES.find(candidate => existsSync(join(candidate, 'node_modules', '@deepseek-ai')) && isDsh04(candidate))
 if (hostRoot === undefined) {
   console.log('SKIP 没找到可读的 DSH 安装；设置 DSH_ROOT=<app.asar 解包后的 dsh 目录> 后重跑')
   process.exit(0)
@@ -83,9 +93,13 @@ check('agent.steer exists and wakes next-step', () => {
 })
 
 check('session.snapshotEvents exists', () => {
-  const text = source('dsh-session', 'lib/index.js')
+  // 0.3.0 moved the `Session` class out of `dsh-session` into
+  // `@deepseek-ai/dsh-session-store`, which is what `ctx.sessions` and
+  // `agent.session` now hand out. The guard reads the instance, not the
+  // package, so the assertion follows the class to its new home.
+  const text = source('dsh-session-store', 'lib/index.js')
   must(text, 'snapshotEvents(', '方法定义')
-  return 'dsh-session/lib/index.js'
+  return 'dsh-session-store/lib/index.js'
 })
 
 check('official mutation tools are registered by dsh-tool-fs', () => {
@@ -110,33 +124,14 @@ check('shell check tools are registered by the host', () => {
   return declared.join(', ')
 })
 
-// OPS names are optional here: the host contract file must pass on a machine
-// without dsh-ops, while the OPS integration check covers the dsh-ops side.
-const opsDir = [
-  process.env.DSH_OPS_DIR,
-  process.env.DSH_PROFILE_DIR ? join(process.env.DSH_PROFILE_DIR, 'node_modules', 'dsh-ops') : undefined,
-  join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-ops'),
-].filter(Boolean).find(candidate => existsSync(join(candidate, 'package.json')))
-
-if (opsDir !== undefined) {
-  const registryEntry = join(opsDir, 'lib', 'capabilities', 'registry.js')
-  if (existsSync(registryEntry)) {
-    const { FILE_MUTATIONS, IN_PROCESS_TOOLS } = await import(pathToFileURL(registryEntry).href)
-    check('OPS mutation names match dsh-ops capabilities', () => {
-      const declared = listOf('mutationTools').filter(name => name.startsWith('ops_')).map(name => name.slice(4))
-      const unknown = declared.filter(name => !FILE_MUTATIONS.includes(name))
-      if (unknown.length > 0) throw new Error(`${unknown.join(', ')} 不在 dsh-ops 的文件变更能力里（现有：${FILE_MUTATIONS.join(', ')}）`)
-      return declared.join(', ')
-    })
-    check('ops_bash maps to the dsh-ops shell capability', () => {
-      if (!IN_PROCESS_TOOLS.includes('bash')) throw new Error('dsh-ops 的 shell 能力里没有 bash')
-      if (!listOf('checkTools').includes('ops_bash')) throw new Error('preset 的 checkTools 里没有 ops_bash')
-      return 'ops_bash'
-    })
+check('preset declares only official mutation and shell tools', () => {
+  const mut = listOf('mutationTools')
+  const chk = listOf('checkTools')
+  if (mut.some(name => name.startsWith('ops_')) || chk.some(name => name.startsWith('ops_'))) {
+    throw new Error('preset 仍声明了 ops_* 工具')
   }
-} else {
-  console.log('  ·  跳过 OPS 名称校验（未找到 dsh-ops）')
-}
+  return `${mut.join(', ')} | ${chk.join(', ')}`
+})
 
 check('every {{variable}} used by the preset is registered', () => {
   const loopText = source('dsh-agent-loop', 'lib/index.js')
@@ -166,23 +161,37 @@ check('plugin-manager selectBundle does not clear selectedDefault', () => {
   return 'selectBundle 只改 dsh.profile.bundles'
 })
 
-check('compaction engine is mounted before the directive override runs', () => {
-  // `workflow-compaction` reads `ctx.get('compaction')`, so the row that
-  // provides the engine must come first in the same group. Reversing the two
-  // rows would leave the group with no backend and no warning at install time.
+check('compaction group disables auto compaction and keeps manual /compact', () => {
   const group = preset.slice(preset.indexOf('- id: compaction\n'))
-  const engineAt = group.indexOf("name: '@deepseek-ai/dsh-compaction-basic'")
-  const patchAt = group.indexOf('name: ./compaction.mjs')
-  if (engineAt === -1) throw new Error('compaction 组里没有宿主引擎行')
-  if (patchAt === -1) throw new Error('compaction 组里没有 ./compaction.mjs 行')
-  if (patchAt < engineAt) throw new Error('./compaction.mjs 必须排在宿主引擎之后，否则取不到引擎实例')
-  return 'engine -> directive override'
+  const groupBody = group.slice(0, group.indexOf('# ──', 10) > 0 ? group.indexOf('# ──', 10) : group.length)
+  if (!groupBody.includes('auto: false')) throw new Error('compaction-basic 未配置 auto: false')
+  if (!groupBody.includes("@deepseek-ai/dsh-command-compact")) throw new Error('缺少手动 command-compact')
+  if (groupBody.includes('./compaction.mjs')) throw new Error('仍挂载已删除的 ./compaction.mjs')
+  if (existsSync(join(ROOT, 'preset', 'compaction.mjs'))) throw new Error('preset/compaction.mjs 文件仍存在')
+  const basic = source('dsh-compaction-basic', 'lib/index.js')
+  must(basic, '"auto"', 'compaction-basic 的 auto 配置键')
+  return 'compaction-basic auto:false + command-compact，无自定义包装'
 })
 
-check('compaction service name is `compaction`', () => {
-  const text = source('dsh-compaction', 'lib/index.js')
-  must(text, 'super(ctx, "compaction")', 'CompactionEngine 的 service 名')
-  return 'ctx.compaction'
+check('commands log raw input as command/run.data.args', () => {
+  const text = source('dsh-commands', 'lib/index.js')
+  must(text, 'command/run', 'command/run 事件')
+  must(text, 'args: parsed.rawInput', 'command/run 的 args 字段')
+  return 'command/run carries args'
+})
+
+check('systemPrompt.context supports per-session dynamic context refresh', () => {
+  const text = source('dsh-system-prompt', 'lib/index.js')
+  must(text, 'context(context)', 'systemPrompt.context 方法')
+  must(text, 'refreshContext(', 'systemPrompt.refreshContext 方法')
+  return 'context(context) + refreshContext()'
+})
+
+check('tools.guard registers synchronous monotonic denials checked per agent chain', () => {
+  const text = source('dsh-tools', 'lib/index.js')
+  must(text, 'guard(guard)', 'tools.guard 方法')
+  must(text, 'checkGuards(exec)', 'tools.checkGuards 方法')
+  return 'tools.guard + checkGuards(exec.agent chain)'
 })
 
 // ---- contracts the guard gained after 0.4.3 ----
@@ -191,7 +200,7 @@ check('compaction service name is `compaction`', () => {
 // rename is caught here instead of showing up as "the guard stopped working".
 
 check('the session log exposes a ranged snapshot for incremental reads', () => {
-  const text = source('dsh-session', 'lib/index.js')
+  const text = source('dsh-session-store', 'lib/index.js')
   must(text, 'snapshotEvents(fromSeq', '带 fromSeq 的 snapshotEvents 签名')
   return 'snapshotEvents(fromSeq, toSeqExclusive)'
 })
@@ -242,19 +251,23 @@ check('turn boundaries are logged, so turn-less events can be attributed', () =>
 
 check('agent creation runs `setup` before `agent/created` is announced', () => {
   const text = source('dsh-agent-loop', 'lib/index.js')
-  must(text, 'setup: options.setup', 'createAgent / resume 透传 setup 回调')
-  const at = text.indexOf('async initializeAgent(')
-  if (at === -1) throw new Error('找不到 initializeAgent，宿主创建路径结构变了')
-  const body = text.slice(at, at + 8000)
+  must(text, 'setup?.(agent.ctx, agent)', 'initializeAgent 调用 setup 回调')
+  if (!/\bsetup,\s*\n\s*signal,/.test(text)) throw new Error('startAgent 不再把 request.setup 透传给 initializeAgent')
+  const at = text.indexOf('setup?.(agent.ctx, agent)')
+  const body = text.slice(Math.max(0, at - 6000), at + 4000)
+  const rel = text.indexOf('setup?.(agent.ctx, agent)') - Math.max(0, at - 6000)
   const setupAt = body.indexOf('setup?.(agent.ctx, agent)')
-  const enterAt = body.indexOf('agents.enter(agent)')
-  const announceAt = body.indexOf('agents.announce(agent')
-  if (setupAt === -1) throw new Error('initializeAgent 里没有 setup?.(agent.ctx, agent) 调用')
-  if (enterAt === -1 || announceAt === -1) throw new Error('initializeAgent 里没有 agents.enter / agents.announce')
-  if (!(setupAt < enterAt && enterAt < announceAt)) {
-    throw new Error('setup 不再先于 agents.enter / agents.announce —— 预设会在 agent/created 之后才挂载，OPS 工具面会静默消失')
+  const enterAt = body.indexOf('agents.enter(agent)', rel - 2000 > 0 ? 0 : 0)
+  const enterIndex = body.indexOf('.agents.enter(agent)')
+  const announceIndex = body.indexOf('.agents.announce(agent')
+  if (setupAt === -1 || enterIndex === -1 || announceIndex === -1) {
+    throw new Error('找不到 setup / agents.enter / agents.announce 序列')
   }
-  return 'setup -> enter -> announce（agent/created）'
+  if (!(setupAt < enterIndex && enterIndex < announceIndex)) {
+    throw new Error(`setup 不再先于 agents.enter / agents.announce：${setupAt}, ${enterIndex}, ${announceIndex}`)
+  }
+  void enterAt
+  return 'setup -> agents.enter -> agents.announce（0.4 startAgent 透传）'
 })
 
 check('the system-prompt package exports `renderPrompt`', () => {
@@ -363,16 +376,19 @@ check('only the root Session may change the Team selection', () => {
   return 'root-only + 同值不重复写（/wf-board on 幂等）'
 })
 
-check('the Team tools are gated on the per-session selection', () => {
+check('the Team tools are added per Agent by the session selection', () => {
   const tool = source('dsh-tool-agent-team', 'lib/index.js')
-  // Each of the four tools resolves availability per step, which is why a
-  // disabled session must not see them in the admitted tool surface.
-  const gated = (tool.match(/when: \(\{ agent \}\) => enabled\(agent\) \}/g) ?? []).length
-  if (gated !== 4) throw new Error(`team_task_* 的 when 闸门应有 4 个，实际 ${gated} 个`)
+  // 0.3.0 replaced step-time tool conditions (`when: ({ agent }) => …`) with
+  // tools a provider adds for each Agent: the row keeps an AgentToolRegistry and
+  // replaces one Agent's set whenever the root Session's Team mode changes. The
+  // guarantee the task board depends on is unchanged — a session that has not
+  // run `/wf-board on` never sees the four tools — only the mechanism moved.
+  must(tool, 'new AgentToolRegistry()', '按 Agent 增删工具的注册表')
+  must(tool, 'tools.set(agent, enabled(agent) ? TEAM_TOOL_NAMES : [])', '按 isEnabled 替换该 Agent 的工具集')
   for (const name of ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']) {
     must(tool, `name: "${name}"`, `工具 ${name}`)
   }
-  return '4 个 team_task_* 工具各自按 isEnabled 闸门'
+  return '4 个 team_task_* 工具由 AgentToolRegistry 按 isEnabled 逐 Agent 增删'
 })
 
 check('spawn_teammate does not exist in this host', () => {
@@ -409,20 +425,26 @@ check('the worktree bundle is separate from the base layer and from the desktop 
   // reachable by an overlay — which is exactly how the smoke covers it.
   const service = source('dsh-experimental-worktree', 'lib/index.js')
   must(service, 'super(ctx, "worktrees")', 'worktrees 服务名')
-  for (const method of ['async create(agent', 'async restore(agent', 'cleanupOf(']) {
+  for (const method of ['async create(agent', 'async restore(agent', 'async enter(agent', 'async exit(agent', 'cleanupOf(']) {
     must(service, method, `worktrees.${method.trim()}`)
   }
   const tool = source('dsh-experimental-tool-worktree', 'lib/index.js')
-  must(tool, 'name: "create_worktree"', 'create_worktree 工具名')
+  // 0.3.0 merged `create_worktree` into `enter_worktree` and added
+  // `exit_worktree`, which is what `st-worktree` now has to describe.
+  must(tool, 'name: "enter_worktree"', 'enter_worktree 工具名')
+  must(tool, 'name: "exit_worktree"', 'exit_worktree 工具名')
+  if (tool.includes('name: "create_worktree"')) {
+    throw new Error('create_worktree 又回来了：st-worktree 的「进入/离开」两段说明要按新工具名重写')
+  }
   if (tool.includes('list_worktrees') || tool.includes('remove_worktree')) {
     throw new Error('宿主新增了 worktree 的 list/remove 工具：st-worktree 的收尾说明必须改写')
   }
   // The two parameters `st-worktree` names, and the no-fetch rule. Matched by
   // shape rather than by exact indentation, so a reformat does not fail this.
-  if (!/\bname: \{\s*type: "string"/u.test(tool)) throw new Error('create_worktree 没有 name 参数')
-  if (!/\bfrom: \{\s*type: "string"/u.test(tool)) throw new Error('create_worktree 没有 from 参数（baseRef）')
+  if (!/\bname: \{\s*type: "string"/u.test(tool)) throw new Error('enter_worktree 没有 name 参数')
+  if (!/\bfrom: \{\s*type: "string"/u.test(tool)) throw new Error('enter_worktree 没有 from 参数（baseRef）')
   must(tool, 'Defaults to HEAD; no fetch is performed', '不 fetch 的语义')
-  return 'base 没有；两个包都在宿主 node_modules 里；只有 create_worktree（无 list/remove）'
+  return 'base 没有；两个包都在宿主 node_modules 里；只有 enter_worktree / exit_worktree（无 list/remove）'
 })
 
 check('the worktree bundle patches itself in as a service row plus a tool row', () => {

@@ -1,7 +1,7 @@
 /**
  * Turn-guard checks: the host adapter (`agent/turn-stopping` -> steer), the
  * pure turn decision, verification facts, failure stop-loss and the per-turn
- * budget. Fixtures use the real event shapes, including OPS metadata.
+ * budget. Fixtures use the official tool event shapes.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -16,9 +16,6 @@ import {
   call,
   events,
   officialShell,
-  opsBash,
-  opsOutcome,
-  opsShell,
   resetSeq,
   result,
 } from './fixtures/events.mjs'
@@ -35,12 +32,13 @@ const checkAsync = async (label, fn) => {
   passed += 1
 }
 
-function makeRun(config = {}) {
+function makeRun(config = {}, services = {}) {
   const handlers = new Map()
   const steers = []
   const warnings = []
   const ctx = {
     on(name, handler) { handlers.set(name, handler) },
+    get(name) { return services[name] },
     logger: { warn: message => warnings.push(message) },
   }
   apply(ctx, config)
@@ -60,14 +58,17 @@ const textOf = steer => steer.content.map(block => block.text).join('\n')
 resetSeq()
 
 // ---- pure evidence facts ----
-check('OPS foreground exit 0 completes; nonzero and missing facts do not', () => {
-  const ok = toolOutcomes(events(...opsBash(1, 'c1', 'npm test', 0)))[0]
+check('shell process facts complete on exit 0 and fail on nonzero; ops_bash is not a shell', () => {
+  const ok = toolOutcomes(events(...officialShell(1, 'c1', 'bash', 'npm test', 0)))[0]
   assert.equal(processFact(ok).completed, true)
-  const bad = toolOutcomes(events(...opsBash(1, 'c2', 'npm test', 2)))[0]
+  const bad = toolOutcomes(events(...officialShell(1, 'c2', 'pwsh', 'npm test', 2)))[0]
   assert.equal(processFact(bad).completed, false)
-  const background = toolOutcomes(events(...opsShell(1, 'c3', { command: 'npm test' }, undefined)))[0]
-  assert.equal(processFact(background).completed, false)
-  assert.equal(processFact(background).reason, 'missing-ops-shell-facts')
+  assert.equal(processFact(bad).exitCode, 2)
+  const ops = toolOutcomes(events(
+    call(1, 'c3', 'ops_bash', { command: 'npm test' }),
+    result(1, 'c3', { meta: { exitCode: 0, opsShell: { exitCode: 0 } } }),
+  ))[0]
+  assert.equal(processFact(ops), null)
 })
 
 check('official shell uses structured exitCode and text fallback', () => {
@@ -290,22 +291,48 @@ check('bad config throws at mount', () => {
   assert.throws(() => makeRun({ evidenceScope: 'loose' }), /evidenceScope/)
 })
 
-await checkAsync('OPS completed + ops_bash success closes without a nudge', async () => {
+await checkAsync('official edit + bash success closes without a nudge', async () => {
   const run = makeRun()
   await run.stop(events(
-    ...opsOutcome(1, 'c1', 'ops_write_file', { file_path: 'a.ts' }, { status: 'completed' }),
-    ...opsBash(1, 'c2', 'npm test', 0),
+    call(1, 'c1', 'edit', { file_path: 'a.ts' }), result(1, 'c1'),
+    ...officialShell(1, 'c2', 'bash', 'npm test', 0),
   ), 1)
   assert.equal(run.steers.length, 0)
 })
 
-await checkAsync('OPS background shell is not verification', async () => {
+await checkAsync('ops_* tools are neither mutation facts nor verification evidence', async () => {
+  const opsOnly = makeRun()
+  await opsOnly.stop(events(
+    call(1, 'c1', 'ops_write_file', { file_path: 'a.ts' }),
+    result(1, 'c1', { meta: { opsOutcome: { status: 'completed' } } }),
+    call(1, 'c2', 'ops_bash', { command: 'npm test' }),
+    result(1, 'c2', { meta: { exitCode: 0, opsShell: { exitCode: 0 } } }),
+  ), 1)
+  assert.equal(opsOnly.steers.length, 0, 'ops_write_file must not count as a mutation')
+
   const run = makeRun()
   await run.stop(events(
-    ...opsOutcome(1, 'c1', 'ops_write_file', { file_path: 'a.ts' }, { status: 'completed' }),
-    ...opsShell(1, 'c2', { command: 'npm test' }, undefined),
+    call(1, 'c1', 'write', { file_path: 'a.ts' }), result(1, 'c1'),
+    call(1, 'c2', 'ops_bash', { command: 'npm test' }),
+    result(1, 'c2', { meta: { exitCode: 0, opsShell: { exitCode: 0 } } }),
   ), 1)
+  assert.equal(run.steers.length, 1, 'ops_bash exit 0 must not prove an official write')
+})
+
+await checkAsync('handoff fires at 50% context pressure and stays latched while usage stays high', async () => {
+  let pressure = { pressureTokens: 490, contextWindow: 1000 }
+  const run = makeRun({}, { tokenMeter: { contextPressure: () => pressure } })
+  const id = `handoff-basic-${Math.random().toString(36).slice(2)}`
+  await run.stop(events(...officialShell(1, 'c1', 'bash', 'git status', 0)), 1, {}, id)
+  assert.equal(run.steers.length, 0, '49% must not trigger handoff')
+
+  pressure = { pressureTokens: 500, contextWindow: 1000 }
+  await run.stop(events(...officialShell(2, 'c2', 'bash', 'git status', 0)), 2, {}, id)
   assert.equal(run.steers.length, 1)
+  assert.match(textOf(run.steers[0]), /上下文已用约 50%（达到 50% 阈值）/)
+  assert.match(textOf(run.steers[0]), /`handoff`/)
+  assert.match(textOf(run.steers[0]), /\.agent\/workflow\/handoff\//)
+  assert.doesNotMatch(textOf(run.steers[0]), /压缩引擎/)
 })
 
 await checkAsync('project verify.json can make a custom command strong', async () => {

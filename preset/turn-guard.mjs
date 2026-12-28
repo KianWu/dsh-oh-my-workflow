@@ -11,8 +11,8 @@
  *  - `escalate`  — any failures repeated (`anyFailStreak` times), even when the
  *                  commands differ: the model is cycling, not converging;
  *  - `evidence`  — files changed and no successful verification proves them;
- *  - `persist`   — context pressure is high and the long-task progress file is
- *                  stale (advisory, only when a progress file exists);
+ *  - `handoff`   — context usage reached `handoffThreshold` (advisory, once
+ *                  per crossing; re-arms below `handoffThreshold - 0.05`);
  *  - `pending`   — a work record still lists unfinished items (advisory, off
  *                  unless the project opts in).
  *
@@ -22,8 +22,8 @@
  *  - at most `maxSteersPerChain` steers between two human messages, so a goal
  *    driver or a scheduled prompt cannot turn the guard into a loop;
  *  - pure documentation edits are exempt from the behavioral evidence rule;
- *  - failures are compared by tool + command/target + OPS error code, so two
- *    different errors do not count as "the same fix twice";
+ *  - failures are compared by tool + command/target, so two different errors
+ *    do not count as "the same fix twice";
  *  - host-observed workspace changes (`workspace/changes`) widen the mutation
  *    facts beyond the known tool list, so a formatter or `git apply` is no
  *    longer invisible;
@@ -61,10 +61,10 @@ import {
   wordingTier,
 } from './guard/loop.mjs'
 import {
+  DEFAULT_HANDOFF_THRESHOLD,
   pressureRatio,
   progressFiles,
   readPending,
-  staleProgress,
 } from './guard/workspace.mjs'
 import { guardState } from './guard/state.mjs'
 import { compactList, createTelemetry, resolveTelemetryFile } from './guard/telemetry.mjs'
@@ -81,14 +81,14 @@ const DEFAULTS = Object.freeze({
   unstick: true,
   escalate: true,
   observed: true,
-  persist: true,
+  handoffReminder: true,
   pending: false,
   telemetry: false,
   failStreak: 2,
   anyFailStreak: 3,
   maxSteersPerTurn: 2,
   maxSteersPerChain: 4,
-  pressureThreshold: 0.6,
+  handoffThreshold: DEFAULT_HANDOFF_THRESHOLD,
   assumeOfficialShellSuccess: true,
   evidenceScope: 'balanced',
   includeSubagents: true,
@@ -165,14 +165,14 @@ export function normalizeOptions(raw = {}) {
     unstick: booleanOption(config, 'unstick'),
     escalate: booleanOption(config, 'escalate'),
     observed: booleanOption(config, 'observed'),
-    persist: booleanOption(config, 'persist'),
+    handoffReminder: booleanOption(config, 'handoffReminder'),
     pending: booleanOption(config, 'pending'),
     telemetry: booleanOption(config, 'telemetry'),
     failStreak: positiveInteger(config, 'failStreak'),
     anyFailStreak: positiveInteger(config, 'anyFailStreak'),
     maxSteersPerTurn: positiveInteger(config, 'maxSteersPerTurn'),
     maxSteersPerChain: positiveInteger(config, 'maxSteersPerChain'),
-    pressureThreshold: ratioOption(config, 'pressureThreshold'),
+    handoffThreshold: ratioOption(config, 'handoffThreshold'),
     includeSubagents: booleanOption(config, 'includeSubagents'),
     evidenceScope: enumOption(config, 'evidenceScope', ['balanced', 'strict'], DEFAULTS.evidenceScope),
     assumeOfficialShellSuccess: booleanOption(config, 'assumeOfficialShellSuccess'),
@@ -203,14 +203,14 @@ export function guardOptionsSnapshot(options) {
     unstick: source.unstick === true,
     escalate: source.escalate === true,
     observed: source.observed === true,
-    persist: source.persist === true,
+    handoffReminder: source.handoffReminder === true,
     pending: source.pending === true,
     telemetry: source.telemetry === true,
     failStreak: Number.isInteger(source.failStreak) ? source.failStreak : null,
     anyFailStreak: Number.isInteger(source.anyFailStreak) ? source.anyFailStreak : null,
     maxSteersPerTurn: Number.isInteger(source.maxSteersPerTurn) ? source.maxSteersPerTurn : null,
     maxSteersPerChain: Number.isInteger(source.maxSteersPerChain) ? source.maxSteersPerChain : null,
-    pressureThreshold: typeof source.pressureThreshold === 'number' ? source.pressureThreshold : null,
+    handoffThreshold: typeof source.handoffThreshold === 'number' ? source.handoffThreshold : null,
     evidenceScope: typeof source.evidenceScope === 'string' ? source.evidenceScope : null,
   }
 }
@@ -308,20 +308,20 @@ export function evaluateTurn(outcomes, options = {}) {
  * Advisory rules. They never override a hard rule; the adapter only reads them
  * when `evaluateTurn` returned `allow`.
  *
- * @param input - `{ persist, pressure, pressureThreshold, progressFiles,
- *   mutatedFiles, pending }`.
- * @returns `Array<{ rule: 'persist' | 'pending', ... }>`, possibly empty.
+ * @param input - `{ handoffReminder, handoffThreshold, pressure,
+ *   handoffAlreadyNotified, pending }`.
+ * @returns `Array<{ rule: 'handoff' | 'pending', ... }>`, possibly empty.
  */
 export function evaluateAdvisories(input = {}) {
   const advisories = []
 
-  if (input.persist === true) {
+  if (input.handoffReminder !== false && input.handoffAlreadyNotified !== true) {
     const ratio = pressureRatio(input.pressure)
-    const threshold = input.pressureThreshold
-    const files = Array.isArray(input.progressFiles) ? input.progressFiles : []
-    if (ratio !== null && typeof threshold === 'number' && ratio >= threshold
-      && files.length > 0 && staleProgress(files, input.mutatedFiles)) {
-      advisories.push({ rule: 'persist', ratio, threshold, files })
+    const threshold = typeof input.handoffThreshold === 'number' && Number.isFinite(input.handoffThreshold)
+      ? input.handoffThreshold
+      : DEFAULT_HANDOFF_THRESHOLD
+    if (ratio !== null && ratio >= threshold) {
+      advisories.push({ rule: 'handoff', ratio, threshold })
     }
   }
 
@@ -373,13 +373,12 @@ function escalateText(trailing, tier = 1) {
   return base.join('')
 }
 
-function persistText(advisory, tier = 1) {
+function handoffText(advisory, tier = 1) {
   const percent = Math.round(advisory.ratio * 100)
   const threshold = Math.round(advisory.threshold * 100)
-  const file = advisory.files[0]
   const base = [
-    `workflow 检查点 — 上下文已用约 ${percent}%（阈值 ${threshold}%），但本轮没有更新进度文件。`,
-    `先把已验证的进展、证据和下一步写进 \`${file}\`，再继续；否则压缩或换会话会丢掉这些事实（st-context-reset）。`,
+    `workflow 检查点 — 上下文已用约 ${percent}%（达到 ${threshold}% 阈值）。`,
+    '请先收尾当前子任务，加载 `handoff` 技能，把目标、已完成、未完成、关键决策、验证证据和下一步写入交接文档（`.agent/workflow/handoff/` 目录下），把文档路径告诉用户并建议在新会话继续；不要继续无边界扩大上下文。',
   ]
   const suffix = tierSuffix(tier)
   if (suffix !== '') base.push(suffix)
@@ -453,6 +452,23 @@ export function apply(ctx, rawConfig = {}) {
       // Report what is actually in force for this session, so the client
       // support row never has to guess the caps it displays.
       state.options = guardOptionsSnapshot(options)
+
+      // Hysteresis: once notified, stay latched until usage drops below
+      // `handoffThreshold - 0.05` so hovering around 50% cannot nag repeatedly.
+      let pressure
+      if (options.handoffReminder && typeof ctx.get === 'function') {
+        try {
+          pressure = ctx.get('tokenMeter')?.contextPressure?.(session)
+        } catch {
+          pressure = undefined
+        }
+      }
+      const ratio = pressureRatio(pressure)
+      if (ratio !== null && ratio < options.handoffThreshold - 0.05) {
+        state.handoffNotified = false
+        state.handoffNotifiedTurn = null
+      }
+
       // Incremental read when the host exposes a log offset; otherwise the
       // whole log, which is the behaviour this guard has always had.
       let events
@@ -524,13 +540,10 @@ export function apply(ctx, rawConfig = {}) {
 
       let advisory = null
       if (analysis.rule === 'allow') {
-        const persistEnabled = options.persist
+        const handoffEnabled = options.handoffReminder
         const pendingEnabled = project.pending ?? options.pending
-        if (persistEnabled || pendingEnabled) {
-          const pressure = persistEnabled && typeof ctx.get === 'function'
-            ? ctx.get('tokenMeter')?.contextPressure?.(session)
-            : undefined
-          const files = persistEnabled ? await progressFiles(cwd) : []
+        if (handoffEnabled || pendingEnabled) {
+          const files = pendingEnabled ? await progressFiles(cwd) : []
           const configured = project.pendingFiles?.length > 0
             ? project.pendingFiles
               .map(file => (isAbsolute(file) ? file : (cwd === '' ? null : join(cwd, file))))
@@ -538,11 +551,10 @@ export function apply(ctx, rawConfig = {}) {
             : files
           const pending = pendingEnabled ? await readPending(configured) : null
           const advisories = evaluateAdvisories({
-            persist: persistEnabled,
+            handoffReminder: options.handoffReminder,
             pressure,
-            pressureThreshold: options.pressureThreshold,
-            progressFiles: files,
-            mutatedFiles: analysis.mutatedFiles,
+            handoffThreshold: options.handoffThreshold,
+            handoffAlreadyNotified: state.handoffNotified,
             pending,
           })
           advisory = advisories[0] ?? null
@@ -625,8 +637,8 @@ export function apply(ctx, rawConfig = {}) {
           ? escalateText(analysis.trailingFailures, tier)
           : rule === 'evidence'
             ? evidenceText(analysis.unprovenFiles, tier)
-            : rule === 'persist'
-              ? persistText(advisory, tier)
+            : rule === 'handoff'
+              ? handoffText(advisory, tier)
               : pendingText(advisory, tier)
 
       agent.steer({
@@ -635,6 +647,12 @@ export function apply(ctx, rawConfig = {}) {
         content: [{ type: 'text', text }],
         source: { kind: SOURCE_KIND },
       })
+      // Latch only when the steer was actually handed to the session. Chain
+      // caps, per-turn budgets or dedup skips above leave it unset.
+      if (rule === 'handoff') {
+        state.handoffNotified = true
+        state.handoffNotifiedTurn = turn
+      }
       state.chain = recordChainSteer(state.chain, rule)
       record('steer')
     } catch (error) {

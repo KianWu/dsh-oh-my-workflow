@@ -124,7 +124,7 @@ try {
     assert.match(skill, /## `.agent\/AGENTS.md` 模板/)
     assert.match(skill, /已存在.*不覆盖/)
     assert.match(skill, /未知.*待确认/)
-    assert.match(skill, /快速档不创建/)
+    assert.match(skill, /快速档(跳过自动初始化|和标准档不自动创建|不创建)/)
     assert.match(skill, /\.agent\/workflow\/verify\.json/)
   })
 

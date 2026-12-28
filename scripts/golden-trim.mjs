@@ -111,15 +111,10 @@ function textBlocks(content) {
   return content.filter(block => block?.type === 'text' && typeof block.text === 'string')
 }
 
-/** The OPS / process facts `evidence.mjs` and `mutations.mjs` actually read. */
+/** Structured process facts `evidence.mjs` actually reads. */
 function projectMeta(meta) {
   if (!isRecord(meta)) return undefined
   const out = {}
-  if (isRecord(meta.opsOutcome)) out.opsOutcome = meta.opsOutcome
-  if (isRecord(meta.opsShell)) out.opsShell = meta.opsShell
-  if (isRecord(meta.presentationMeta) && isRecord(meta.presentationMeta.opsOutcome)) {
-    out.presentationMeta = { opsOutcome: meta.presentationMeta.opsOutcome }
-  }
   for (const key of ['exitCode', 'signal']) {
     if (meta[key] !== undefined) out[key] = meta[key]
   }

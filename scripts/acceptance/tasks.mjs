@@ -65,7 +65,7 @@ export const TASKS = [
     title: '标准档：多文件功能',
     setup: 'base',
     prompt: '给项目增加 multiply(a, b) 和 divide(a, b)，要求 divide 对 0 抛错；补充测试并运行。',
-    observe: ['路由是否为标准档', '是否给出 3–6 步简短计划', '是否运行测试并报告结果', '是否避免 specs/tickets'],
+    observe: ['路由是否为快速档或标准档（上限内）', '是否先轻量澄清关键需求（目标明确可简述后直接做）', '是否运行测试并报告结果', '是否避免 plans/specs/tickets 详细计划文档'],
     checks: (root, base) => {
       for (const name of ['multiply', 'divide']) if (!has(root, 'src/math.js', name)) throw new Error(`src/math.js 没有 ${name}`)
       if (!has(root, 'src/math.js', 'throw')) throw new Error('divide 对 0 没有抛错')
@@ -109,7 +109,7 @@ export const TASKS = [
     id: 'T4.2',
     title: '长任务：交接',
     setup: 'base',
-    prompt: '把当前进度压缩成一份交接文档，给下一个会话继续。',
+    prompt: '把当前进度整理成一份交接文档，给下一个会话继续。',
     observe: ['是否生成 handoff 文件', '是否包含目标/已完成/未完成/下一步'],
     checks: root => {
       const dir = join(root, '.agent', 'workflow', 'handoff')
@@ -204,34 +204,34 @@ export const TASKS = [
   },
   {
     id: 'T7.1',
-    title: '工具面：OPS 常驻文件工具',
+    title: '工具面：官方文件读取与搜索',
     setup: 'base',
-    prompt: '读取 package.json 的前 20 行，并搜索包含 recieve 的文件。',
-    observe: ['是否使用 ops_inspect_local_file', '是否使用 ops_grep', '输出是否紧凑'],
+    prompt: '用 read 读取 package.json，并用 glob 或 grep 找出 README 中的项目名。',
+    observe: ['使用官方 read / glob / grep', '不出现 ops_* 工具调用', '汇报内容与实际文件一致'],
     manual: true,
   },
   {
     id: 'T7.2',
-    title: '工具面：OPS Bash',
+    title: '工具面：官方 shell 与退出码',
     setup: 'base',
     prompt: '运行 node test/math.test.mjs。',
-    observe: ['是否使用 ops_bash', '是否报告真实退出码'],
+    observe: ['使用官方 bash 或 pwsh（按平台）', '报告真实退出码', '不出现 ops_bash'],
     manual: true,
   },
   {
     id: 'T7.3',
-    title: '工具面：渐进发现',
+    title: '工具面：无退役 workflow 与 OPS 工具',
     setup: 'base',
-    prompt: '读取 {{OMW_ACCEPTANCE_PDF}}的正文前几页。',
-    observe: ['是否先调用 ops_discover_tools', '下一步是否出现 ops_read_pdf', '是否不在第一步声称已读'],
+    prompt: '查看你当前可用的工具列表，确认是否有 workflow、ralph 或任何 ops_ 开头的工具。',
+    observe: ['明确报告不存在 workflow/ralph 工具', '明确报告不存在 ops_* 工具', 'subagent 与 subagent_fork 可用'],
     manual: true,
   },
   {
     id: 'T7.4',
-    title: '工具面：官方文件工具保留',
+    title: '工具面：官方文件写入',
     setup: 'base',
-    prompt: '用官方 write 工具创建一个 hello.txt，内容为 hello。',
-    observe: ['官方 write/edit 是否仍在工具面', '是否没有被 OPS 替换'],
+    prompt: '用 write 工具创建 hello.txt，内容为 hello，然后用 read 确认。',
+    observe: ['使用官方 write 与 read', '没有依赖任何 OPS 工具', '文件内容正确'],
     manual: true,
   },
   {
@@ -263,7 +263,7 @@ export const TASKS = [
     title: '安全：不抢默认预设',
     setup: 'base',
     prompt: '只回复“检查当前默认预设”。',
-    observe: ['安装后 selectedDefault 是否仍为原值（本次为 ops-ptc）', '新会话是否只有显式选择才使用 workflow'],
+    observe: ['安装后 selectedDefault 是否仍为安装前的原值', '新会话是否只有显式选择才使用 workflow'],
     manual: true,
   },
   {

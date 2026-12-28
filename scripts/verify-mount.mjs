@@ -20,11 +20,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CANDIDATES = [
   process.env.DSH_ROOT,
-  join(ROOT, '..', '.tmp', 'dsh-asar', 'dsh'),
+  join(ROOT, '..', '.tmp', 'dsh-asar-0.4.0-rc.1', 'dsh'),
   'E:/Profession/DeepSeekHarness/resources/app.asar.unpacked/dsh',
 ].filter(candidate => typeof candidate === 'string' && candidate !== '')
 
-const root = CANDIDATES.find(candidate => existsSync(join(candidate, 'node_modules', '@deepseek-ai')))
+const isDsh04 = candidate => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'))
+    return typeof pkg.version === 'string' && pkg.version.startsWith('0.4.')
+  } catch { return false }
+}
+const root = CANDIDATES.find(candidate => existsSync(join(candidate, 'node_modules', '@deepseek-ai')) && isDsh04(candidate))
 if (root === undefined) {
   console.log('SKIP 没找到可读的 DSH 安装；设置 DSH_ROOT=<app.asar 解包后的 dsh 目录> 后重跑')
   process.exit(0)

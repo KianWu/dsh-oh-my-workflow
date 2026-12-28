@@ -426,10 +426,13 @@
       "repository": null,
       "license": "MIT",
       "copyright": "Copyright (c) 2026 oh-my-workflow contributors",
-      "catalogDescription": "并行子代理的 git worktree 隔离：何时开、怎么用 create_worktree、怎么收尾。Use when several subagents will edit files in parallel.",
+      "catalogDescription": "并行子代理的 git worktree 隔离：何时开、怎么用 enter_worktree / exit_worktree、怎么收尾。Use when several subagents will edit files in parallel.",
       "localAdaptations": [
         {
           "note": "0.5.0 新增（阶段 C）：给 persona 里「会改文件的并行子任务各自在独立 git worktree 里做」一个可执行落点；含能力缺席时的四条降级路径。"
+        },
+        {
+          "note": "宿主 0.3.0：create_worktree 并入 enter_worktree（同名已存在则进入，否则新建），新增 exit_worktree 离开；working_directory 模型工具已移除，离开只能走 exit_worktree。"
         }
       ]
     }

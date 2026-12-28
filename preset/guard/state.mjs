@@ -63,6 +63,8 @@ export function createGuardState(options = {}) {
         capNoted: false,
         claimed: new Map(),
         turnSpent: new Map(),
+        handoffNotified: false,
+        handoffNotifiedTurn: null,
         // The guard row's normalized options, recorded on the session's first
         // turn close. The client-support row reads it to report the options
         // that are actually in force; `null` means "no turn has closed yet",
@@ -130,6 +132,8 @@ export function createGuardState(options = {}) {
       state.capNoted = false
       state.claimed.clear()
       state.turnSpent.clear()
+      state.handoffNotified = false
+      state.handoffNotifiedTurn = null
       return before
     },
 

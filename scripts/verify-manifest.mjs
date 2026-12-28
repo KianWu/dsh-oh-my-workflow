@@ -36,6 +36,10 @@ const read = (relPath, label) => {
 if (typeof pkg.name !== 'string' || pkg.name.trim() === '') fail('package.json 缺少 name')
 if (typeof pkg.version !== 'string' || pkg.version.trim() === '') fail('package.json 缺少 version')
 if (typeof pkg.description !== 'string' || pkg.description.trim() === '') fail('package.json 缺少 description')
+if (typeof pkg.engines?.dsh !== 'string' || !pkg.engines.dsh.includes('0.4.0-rc.1') || pkg.engines.dsh.includes('<0.4.0-')) {
+  fail(`engines.dsh 不适配当前 0.4.0-rc.1：${pkg.engines?.dsh}`)
+}
+if (pkg.peerDependencies?.['dsh-ops'] !== undefined) fail('package.json 不得再声明 dsh-ops peer dependency')
 if (pkg.license !== 'MIT') fail(`license 应为 MIT，实际 ${pkg.license ?? '缺失'}`)
 if (typeof pkg.repository?.url !== 'string' || !pkg.repository.url.includes('github.com')) {
   fail('repository.url 缺失或不是 GitHub 地址', 'npm 包要靠它关联回收录的仓库')

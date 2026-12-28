@@ -27,7 +27,6 @@ const read = (path, label) => {
 
 const patch = read(patchPath, 'cordis.patch.yml')
 const preset = read(presetPath, 'preset/agent.cordis.yml')
-const ops = read(join(presetDir, 'ops-integration.mjs'), 'preset/ops-integration.mjs')
 
 // ---- 1. include path and loader anchors ----
 const includeMatch = patch.match(/path:\s*"([^"]*agent\.cordis\.yml)"/)
@@ -72,14 +71,12 @@ for (const [label, pattern] of metadata) {
 }
 
 // ---- 3. required preset rows ----
-// `ops-integration` is deliberately NOT in this list in 0.5.0: the row is
-// unmounted (upstream dsh-ops race, see the comment in preset/agent.cordis.yml).
-// It is asserted ABSENT in section 4 instead, so a silent re-add cannot slip
-// through without the crash being reproduced first.
+// dsh-ops and the retired workflow/ralph tools are asserted ABSENT in section 4.
 const requiredRows = [
   ['persona', '常驻人格'],
   ['agent-instructions', '项目规则注入'],
   ['workflow-behavior', '行为规范段落'],
+  ['workflow-tier-cap', '档位上限模块'],
   ['turn-guard', '轮次守卫'],
   ['workflow-commands', '命令面 /wf-*'],
   ['workflow-task-board', '任务板与工单映射'],
@@ -95,44 +92,20 @@ for (const [id, label] of requiredRows) {
   }
 }
 
-// ---- 4. OPS integration: the module is kept, the ROW must stay unmounted ----
-// 0.5.0 unmounts `ops-integration` on purpose. dsh-ops@0.5.7's
-// `lib/integration/diagnostics.js` de-duplicates `attach(agent)` with
-// `entries.has(agent)` but writes `entries.set(...)` only after
-// `await agent.ctx.plugin(...)`; two of the four fire-and-forget `reconcile()`
-// triggers land in that window for a workflow session (the external
-// `preset: 'workflow'` binding plus the `agent-preset/selected` event), so
-// `ops_status` is registered twice and the host dies with
-// `tool "ops_status" is already registered in this scope`. There is no config
-// escape (`mountDiagnostics` runs before `config.enabled`), so the only safe
-// state for 0.5.0 is "file present, row absent".
-//
-// Restore condition: when upstream makes `attach()` idempotent, delete this
-// block's ABSENT assertion, put `['ops-integration', 'OPS Native integration']`
-// back into `requiredRows` above, and re-mount the row in the preset.
-const opsRowMount = /^- id:\s*ops-integration\s*$/m
-if (opsRowMount.test(preset)) {
-  fail(
-    'preset/agent.cordis.yml 又挂载了 ops-integration 行',
-    'dsh-ops@0.5.7 的 diagnostics.attach() 去重非幂等，并发 reconcile() 会重复注册 ops_status 并让宿主 fatal；上游修好之前必须保持不挂载',
-  )
+// ---- 4. removed integrations: dsh-ops and retired workflow/ralph tools ----
+for (const [needle, label] of [
+  ['ops-integration', 'OPS integration 行'],
+  ['dsh-ops', 'dsh-ops 包名'],
+  ['ops_', 'ops_* 工具名'],
+  ['@deepseek-ai/dsh-workflow-ptc', '退役 workflow-ptc 包'],
+  ['@deepseek-ai/dsh-tool-workflow', '退役 tool-workflow 包'],
+  ['@deepseek-ai/dsh-tool-ralph', '退役 tool-ralph 包'],
+  ['workflowEngine', '退役 workflowEngine 隔离'],
+]) {
+  if (preset.split('\n').filter(line => !/^\s*#/.test(line)).join('\n').includes(needle)) fail(`预设仍包含${label}：${needle}`, 'DSH 0.4 与无 OPS 工具面不允许重新引入它')
 }
-// The file itself must survive: it is the ready-made restore path, and a row
-// that is re-added later has to be a known-good module.
-if (!ops.includes('export const options')) fail('preset/ops-integration.mjs 不再导出 options', '恢复挂载时这份文件必须原样可用')
-if (!/export default|export\s*\{/.test(ops)) fail('preset/ops-integration.mjs 不再导出插件默认导出')
-// The module still has to be the reviewed one: public entry only, exact preset
-// id, official read/glob/grep deduplicated, host PowerShell kept. These hold
-// whether or not the row is mounted, so they stay as-is.
-if (!/from 'dsh-ops\/integration'|import\('dsh-ops\/integration'\)/.test(ops)) fail('ops-integration.mjs 必须从 dsh-ops/integration 导入')
-if (/dsh-ops\/lib\//.test(ops)) fail('ops-integration.mjs 不得导入 dsh-ops 私有 lib/* 路径')
-if (!/preset:\s*'workflow'/.test(ops)) fail('ops-integration.mjs 的 preset 必须是 workflow')
-if (!/replaceOfficial:\s*true/.test(ops)) fail('恢复挂载时应去重官方 read/glob/grep（replaceOfficial: true）')
-if (/hidePwsh:\s*true/.test(ops)) fail('恢复挂载时必须保留宿主 PowerShell（hidePwsh: false）')
-if (/id:\s*dsh-ops\s*$/m.test(patch)) fail('根补丁不得覆盖 dsh-ops 配置行')
-// The unmount must be explained where it happens, not only in a changelog.
-if (!/TEMPORARILY NOT MOUNTED/.test(preset)) {
-  fail('preset/agent.cordis.yml 没有说明 ops-integration 为何不挂载', '摘掉一行而不写原因与恢复条件，下一个人只会把它加回去')
+for (const removedFile of ['ops-integration.mjs', 'compaction.mjs']) {
+  if (existsSync(join(presetDir, removedFile))) fail(`已移除的文件仍然存在：preset/${removedFile}`)
 }
 
 // ---- 5. skills root and catalog cap ----
@@ -178,27 +151,35 @@ if (!behaviorOrder) {
 }
 if (!/ctx\.systemPrompt\.section\(/.test(behavior)) fail('behavior.mjs 没有注册 systemPrompt 段落')
 
-// ---- 7. compaction backend ----
-const compaction = read(join(presetDir, 'compaction.mjs'), 'preset/compaction.mjs')
-if (!/name: \.\/compaction\.mjs/.test(preset)) {
-  fail('preset/agent.cordis.yml 的 compaction 组没有挂载 ./compaction.mjs')
+// ---- 7. compaction backend: host engine with auto:false and manual /compact ----
+if (!/id: compaction-basic\s*\n\s+name: '@deepseek-ai\/dsh-compaction-basic'\s*\n\s+config:\s*\n\s+auto: false/.test(preset)) {
+  fail('compaction-basic 没有显式配置 auto: false', 'Workflow 关闭自动压缩但保留手动 /compact')
 }
-// The engine row must stay: this module wraps the mounted instance, it does not
-// provide one, so removing the host row would leave the group with no backend.
-if (!/id: compaction-basic\n\s+name: '@deepseek-ai\/dsh-compaction-basic'/.test(preset)) {
-  fail('compaction 组里必须保留宿主的 compaction-basic 行', 'compaction.mjs 只包装已挂载的引擎，自己不再提供引擎')
+if (!/id: command-compact\s*\n\s+name: '@deepseek-ai\/dsh-command-compact'/.test(preset)) {
+  fail('compaction 组里缺少 command-compact 行，手动 /compact 不可用')
 }
-if (!/ctx\.get\('compaction'\)/.test(compaction)) {
-  fail('compaction.mjs 没有取已挂载的引擎实例', '应从同组已挂载的引擎读取，而不是自己 import 宿主包')
+const tierCapSource = read(join(presetDir, 'tier-cap.mjs'), 'preset/tier-cap.mjs')
+for (const needle of ['systemPrompt.context', 'tools.guard', 'interpolate: false', "name: 'workflow:tier-cap'"]) {
+  if (!tierCapSource.includes(needle)) fail(`tier-cap.mjs 缺少 ${needle}`)
 }
-if (/from '@deepseek-ai\/dsh-compaction-basic'|import\('@deepseek-ai\/dsh-compaction-basic'\)/.test(compaction)) {
-  fail('compaction.mjs 不得 import 宿主压缩包', '该包在 app.asar 内，profile 侧无法解析，导入失败会让整个组失去引擎')
+
+// workflow-plan-bridge must live inside the `planning` group after `plan-mode`
+// so it shares the isolated `planMode` instance used by `exit_plan_mode`.
+const planAt = preset.indexOf("name: '@deepseek-ai/dsh-plan-mode'")
+const bridgeRowAt = preset.indexOf('- id: workflow-plan-bridge')
+const compactionAt = preset.indexOf('- id: compaction\n')
+if (bridgeRowAt < 0 || !/^\s+- id: workflow-plan-bridge\s*$/m.test(preset) || !preset.includes("name: ./plan-bridge.mjs")) {
+  fail('planning 组里缺少 workflow-plan-bridge（./plan-bridge.mjs）行')
+} else if (!(planAt > 0 && bridgeRowAt > planAt && bridgeRowAt < compactionAt)) {
+  fail('workflow-plan-bridge 必须排在 planning 组的 plan-mode 之后、compaction 组之前', '否则会拿到宿主根 planMode 而不是预设隔离实例')
 }
-if (!/tool result middle pruned/.test(compaction)) {
-  fail('compaction.mjs 的指令没有覆盖被裁剪的工具结果标记', '压缩器会凭空编造被裁掉的中段内容')
+const planBridgeSource = read(join(presetDir, 'plan-bridge.mjs'), 'preset/plan-bridge.mjs')
+for (const key of ['workflow_plan', 'planMode.set', 'tierCapOf']) {
+  if (!planBridgeSource.includes(key)) fail(`plan-bridge.mjs 缺少 ${key}`)
 }
-if (!/restore|catch/.test(compaction)) {
-  fail('compaction.mjs 缺少失败回退', '补丁失败时必须保留宿主原有行为')
+const supportSource = read(join(presetDir, 'client-support.mjs'), 'client-support.mjs')
+for (const key of ['exportLatestPlan', "action === 'export-plan'", "flag: 'wx'"]) {
+  if (!supportSource.includes(key)) fail(`client-support.mjs 缺少导出能力：${key}`)
 }
 
 // ---- 7b. guard modules and the mechanisms shipped with the preset ----
@@ -211,7 +192,8 @@ for (const [key, label] of [
   ['telemetry: true', '决策遥测'],
   ['escalate: true', '任意失败升级阶梯'],
   ['maxSteersPerChain:', '跨轮 steer 上限'],
-  ['pressureThreshold:', '上下文压力阈值'],
+  ['handoffThreshold:', '交接提醒上下文阈值'],
+  ['handoffReminder:', '交接提醒开关'],
 ]) {
   const pattern = new RegExp(`^\\s+${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm')
   if (!pattern.test(guardConfig)) {
@@ -228,7 +210,7 @@ if (!/from '\.\/guard\/observed\.mjs'/.test(guardSource)) fail('turn-guard.mjs �
 const stateSource = read(join(presetDir, 'guard', 'state.mjs'), 'preset/guard/state.mjs')
 if (!/createTurnLedger/.test(stateSource)) fail('preset/guard/state.mjs 没有使用增量事件账本')
 if (!/from '\.\/guard\/state\.mjs'/.test(guardSource)) fail('turn-guard.mjs 没有接入共享会话状态（/wf-stop 无法重置守卫链）')
-if (!/evaluateAdvisories/.test(guardSource)) fail('turn-guard.mjs 没有接入建议型规则（persist / pending）')
+if (!/evaluateAdvisories/.test(guardSource)) fail('turn-guard.mjs 没有接入建议型规则（handoff / pending）')
 
 // ---- 7c. command surface ----
 const commandsSource = read(join(presetDir, 'commands.mjs'), 'preset/commands.mjs')
@@ -353,10 +335,11 @@ if (!/modelDiscovery: true/.test(preset)) {
 if (pkg.dsh?.bundle?.patch !== './cordis.patch.yml') fail('dsh.bundle.patch 应为 ./cordis.patch.yml')
 if (!pkg.files?.includes('preset')) fail('files 白名单里没有 preset')
 if (!pkg.files?.includes('cordis.patch.yml')) fail('files 白名单里没有 cordis.patch.yml')
-if (pkg.peerDependencies?.['dsh-ops'] === undefined) fail('缺少 dsh-ops peer dependency')
+if (pkg.peerDependencies?.['dsh-ops'] !== undefined) fail('package.json 仍声明 dsh-ops peer dependency')
+if (typeof pkg.engines?.dsh !== 'string' || !pkg.engines.dsh.includes('0.4.0-rc.1')) fail('engines.dsh 未声明支持 0.4.0-rc.1')
 
 if (failures.length === 0) {
-  console.log('✅ 装配校验通过：补丁、预设本体、OPS 入口、技能根、manifest 一致')
+  console.log('✅ 装配校验通过：补丁、预设本体、无 OPS/退役工具、自动压缩关闭、技能根与 manifest 一致')
   process.exit(0)
 }
 console.error(`\n❌ 装配校验失败（${failures.length} 项）\n`)

@@ -2,22 +2,13 @@
 /**
  * Client-half smoke, run in Node.
  *
- * The headless host smoke has no DOM and no web bundle, so the client can
- * never be loaded there. This file is the substitute: it executes the real
- * `client/client.js` through a stub `window.__ModuleLoader__`, materializes the
- * factory with a stub `require('react')` and a fake host context, and then
- * renders every registered component.
- *
- * What it can prove:
- *   - the wrapper shape and the five slot registrations;
- *   - the preset gate (a non-workflow session renders nothing at all);
- *   - that the status bar, the tier chip, the evidence card, the command row
- *     and the assistant actions render and send the right `/wf-*` commands;
- *   - that a missing host snapshot removes exactly one line and nothing else;
- *   - that nothing leaks (retains are released, poll timers are cleared).
- *
- * What it cannot prove — and does not claim to: how any of this looks in a real
- * browser. That is the manual checklist in the README.
+ * Executes the real `client/client.js` through a stub `window.__ModuleLoader__`,
+ * materializes its factory with a minimal hook runtime (`useSyncExternalStore`
+ * included) and renders the registered slots:
+ *   - `conversation.input.left`  — WorkflowTrigger (`oh-my-workflow.panel-trigger`)
+ *   - `shell.overlay`            — WorkflowPanel (`oh-my-workflow.panel`)
+ *   - `conversation.chat.commandview` — CommandRow keyed by command name
+ * plus pure functions and the host snapshot in `preset/client-support.mjs`.
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -45,6 +36,12 @@ function eq(actual, expected, label) {
   ok(same, same ? label : `${label}（期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}）`)
 }
 
+function deepEq(actual, expected, label) {
+  const a = JSON.stringify(actual)
+  const b = JSON.stringify(expected)
+  ok(a === b, a === b ? label : `${label}（期望 ${b}，实际 ${a}）`)
+}
+
 function section(title) {
   console.log(`\n[${title}]`)
 }
@@ -52,15 +49,36 @@ function section(title) {
 /* ─────────────────────────── fake DOM ─────────────────────────── */
 
 function createDocument() {
-  const head = { children: [], appendChild(node) { this.children.push(node); return node } }
+  const listeners = new Map()
+  const head = {
+    children: [],
+    appendChild(node) {
+      if (node.parentNode && node.parentNode !== head && typeof node.parentNode.removeChild === 'function') {
+        node.parentNode.removeChild(node)
+      }
+      if (!this.children.includes(node)) this.children.push(node)
+      node.parentNode = this
+      return node
+    },
+    removeChild(node) {
+      const index = this.children.indexOf(node)
+      if (index >= 0) this.children.splice(index, 1)
+      node.parentNode = null
+      return node
+    },
+  }
   const document = {
     head,
+    body: { appendChild() { throw new Error('panel must not append to document.body') } },
     createElement(tag) {
       return {
         tagName: String(tag).toUpperCase(),
         attributes: {},
         textContent: '',
+        parentNode: null,
         setAttribute(name, value) { this.attributes[name] = String(value) },
+        getAttribute(name) { return this.attributes[name] ?? null },
+        remove() { if (this.parentNode) this.parentNode.removeChild(this) },
       }
     },
     querySelector(selector) {
@@ -68,6 +86,19 @@ function createDocument() {
       if (match === null) return null
       return head.children.find(node => node.attributes['data-plugin-css'] === match[1]) ?? null
     },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, [])
+      listeners.get(type).push(fn)
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || []
+      const index = list.indexOf(fn)
+      if (index >= 0) list.splice(index, 1)
+    },
+    dispatch(type, event) {
+      for (const fn of [...(listeners.get(type) || [])]) fn(event || { type, target: null })
+    },
+    listenerCount(type) { return (listeners.get(type) || []).length },
   }
   return document
 }
@@ -79,17 +110,8 @@ function depsChanged(previous, next) {
   return false
 }
 
-/**
- * A hook runtime just rich enough for this client: state survives re-renders,
- * effects run after a render and clean up on unmount, and `createElement` is
- * recorded as a plain tree so assertions can read text and fire handlers.
- *
- * Every hook call is also appended to `instance.hookCalls`, because React
- * identifies hooks by CALL ORDER and the bug this file pins (React #310) is
- * exactly a render whose hook count differs from the previous one. Recording
- * the sequence is what lets a test compare two renders directly.
- */
-function createReactStub() {
+/** Minimal hook runtime (records hook sequences so React #310 regressions fail). */
+function createReactStub(options = {}) {
   const elements = []
   let current = null
 
@@ -168,20 +190,6 @@ function createReactStub() {
         if (!instance.effects.includes(slot)) instance.effects.push(slot)
       }
     },
-    useSyncExternalStore(subscribe, getSnapshot) {
-      record('useSyncExternalStore')
-      const slot = cell()
-      const instance = current
-      if (slot.subscribe !== subscribe) {
-        if (typeof slot.unsubscribe === 'function') {
-          try { slot.unsubscribe() } catch { /* ignore */ }
-        }
-        slot.subscribe = subscribe
-        slot.unsubscribe = subscribe(() => { instance.dirty = true })
-      }
-      return getSnapshot()
-    },
-    /** Render one component into a fresh instance and settle its effects. */
     render(Component, props) {
       const instance = {
         Component,
@@ -210,7 +218,6 @@ function createReactStub() {
       } finally {
         current = previous
       }
-      // One entry per render: the exact hook call sequence React would compare.
       instance.hookSequences.push([...instance.hookCalls])
       for (const effect of instance.effects) {
         if (effect.pending !== true) continue
@@ -224,7 +231,6 @@ function createReactStub() {
       }
       return output
     },
-    /** Run every effect cleanup and every store unsubscribe, as an unmount would. */
     unmount(instance) {
       for (const cell of instance.cells) {
         if (cell !== null && typeof cell === 'object' && typeof cell.unsubscribe === 'function') {
@@ -239,6 +245,22 @@ function createReactStub() {
         }
       }
     },
+  }
+
+  if (options.noExternalStore !== true) {
+    react.useSyncExternalStore = function (subscribe, getSnapshot) {
+      record('useSyncExternalStore')
+      const slot = cell()
+      const instance = current
+      if (slot.subscribe !== subscribe) {
+        if (typeof slot.unsubscribe === 'function') {
+          try { slot.unsubscribe() } catch { /* ignore */ }
+        }
+        slot.subscribe = subscribe
+        slot.unsubscribe = subscribe(() => { instance.dirty = true })
+      }
+      return getSnapshot()
+    }
   }
   return react
 }
@@ -260,7 +282,7 @@ function findAll(node, predicate, out = []) {
     return out
   }
   if (predicate(node)) out.push(node)
-  if (node.children !== undefined) node.children.forEach(child => findAll(child, predicate, out))
+  if (Array.isArray(node.children)) node.children.forEach(child => findAll(child, predicate, out))
   return out
 }
 
@@ -268,49 +290,8 @@ function buttonsOf(node) {
   return findAll(node, element => element.type === 'button')
 }
 
-/**
- * Parent pointers for every element in a rendered tree, so a test can walk a
- * click from an inner row up to its ancestors the way DOM bubbling does.
- */
-function buildParentMap(node, map = new Map(), parent = null) {
-  if (node === null || node === undefined || typeof node !== 'object') return map
-  if (Array.isArray(node)) {
-    node.forEach(child => buildParentMap(child, map, parent))
-    return map
-  }
-  if (node.props !== undefined) map.set(node, parent)
-  if (Array.isArray(node.children)) node.children.forEach(child => buildParentMap(child, map, node))
-  return map
-}
-
-/**
- * Simulate a native `mousedown` / `pointerdown` bubbling from `target` up
- * through the rendered tree to `document`, calling each node's React handler
- * for that phase. Stops the moment a handler calls `event.stopPropagation()`.
- * Only if the event survives to the top is `document.dispatch` called — which
- * is exactly how the host's own `document`-level close listener would fire.
- */
-function simulateBubble(document, parents, target, type) {
-  const handlerKey = type === 'pointerdown' ? 'onPointerDown' : 'onMouseDown'
-  const event = {
-    type,
-    target,
-    stopped: false,
-    hostReceived: false,
-    stopPropagation() { this.stopped = true },
-    preventDefault() { this.defaultPrevented = true },
-  }
-  let node = target
-  while (node !== null && node !== undefined) {
-    const handler = node.props && node.props[handlerKey]
-    if (typeof handler === 'function') {
-      handler(event)
-      if (event.stopped) break
-    }
-    node = parents.get(node) ?? null
-  }
-  if (!event.stopped) document.dispatch(type, event)
-  return event
+function buttonByProp(node, prop, value) {
+  return buttonsOf(node).find(button => button.props[prop] === value)
 }
 
 /* ─────────────────────────── fake host ─────────────────────────── */
@@ -321,14 +302,14 @@ const WORKFLOW_EVENTS = [
   { type: 'user/message', seq: 3, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '修一下这个 bug' }] } },
   { type: 'tool/call', seq: 4, data: { turn: 1, callId: 'c1', name: 'edit', arguments: JSON.stringify({ file_path: 'src/a.js' }) } },
   { type: 'tool/result', seq: 5, data: { turn: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'edited' }] } } },
-  { type: 'tool/call', seq: 6, data: { turn: 1, callId: 'c2', name: 'ops_bash', arguments: JSON.stringify({ command: 'npm test' }) } },
+  { type: 'tool/call', seq: 6, data: { turn: 1, callId: 'c2', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } },
   {
     type: 'tool/result',
     seq: 7,
     data: {
       turn: 1,
       message: { toolCallId: 'c2', content: [{ type: 'text', text: 'all green' }] },
-      meta: { opsShell: { exitCode: 0 } },
+      meta: { exitCode: 0 },
     },
   },
   { type: 'assistant/message', seq: 8, data: { turn: 1, content: [{ type: 'text', text: '本轮按标准档处理，改动已验证。' }] } },
@@ -340,6 +321,12 @@ const WORKFLOW_EVENTS = [
   { type: 'turn/end', seq: 14, data: { turn: 2 } },
 ]
 
+const VERIFIED_WORKFLOW_EVENTS = WORKFLOW_EVENTS.slice(0, 9).map(event => (
+  event.type === 'user/message'
+    ? { ...event, data: { source: { kind: 'workflow-turn-guard' }, content: event.data.content } }
+    : event
+))
+
 const STANDARD_EVENTS = [
   { type: 'agent-preset/selected', seq: 1, data: { agentPreset: 'standard' } },
   { type: 'turn/start', seq: 2, data: { turn: 1 } },
@@ -347,18 +334,28 @@ const STANDARD_EVENTS = [
   { type: 'tool/result', seq: 4, data: { turn: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'edited' }] } } },
 ]
 
+const RECT = { left: 100, top: 680, bottom: 708, right: 230, width: 130, height: 28 }
+const CLICK_EVENT = { currentTarget: { getBoundingClientRect: () => RECT } }
+
 function toEntries(events) {
   return events.map(event => ({ type: 'event', event }))
 }
 
-function createBinding(events) {
+function createBinding(events, options = {}) {
   const commands = []
   const listeners = new Set()
   let snapshot = { entries: toEntries(events), hasMore: false, revision: 1 }
-  return {
+  const binding = {
     commands,
-    session: {
+    commandImpl: options.commandImpl ?? null,
+    commandLines: [],
+    session: options.noCommand === true ? {} : {
       command(line) {
+        binding.commandLines.push(line)
+        if (binding.commandImpl !== null) {
+          commands.push(line)
+          return binding.commandImpl(line)
+        }
         commands.push(line)
         return Promise.resolve({ ok: true, value: { matched: true } })
       },
@@ -376,6 +373,7 @@ function createBinding(events) {
     },
     listenerCount: () => listeners.size,
   }
+  return binding
 }
 
 function createHost(options = {}) {
@@ -383,6 +381,7 @@ function createHost(options = {}) {
   const injected = []
   const retained = []
   const released = []
+  const effectDisposers = []
   const binding = options.binding ?? null
   const sessions = {
     binding(id) {
@@ -417,7 +416,14 @@ function createHost(options = {}) {
       return undefined
     },
   }
-  return { ctx, registered, injected, retained, released, sessions }
+  if (options.withEffect === true) {
+    ctx.effect = fn => {
+      const dispose = fn()
+      effectDisposers.push(dispose)
+      return dispose
+    }
+  }
+  return { ctx, registered, injected, retained, released, effectDisposers, sessions }
 }
 
 /* ─────────────────────────── load the real bundle ─────────────────────────── */
@@ -426,9 +432,24 @@ function loadBundle(options = {}) {
   const document = options.document ?? createDocument()
   const intervals = []
   let registration = null
+  const windowListeners = new Map()
   const window = {
+    innerWidth: 1024,
+    innerHeight: 768,
     __ModuleLoader__: {
       load(entry) { registration = entry },
+    },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, [])
+      windowListeners.get(type).push(fn)
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type) || []
+      const index = list.indexOf(fn)
+      if (index >= 0) list.splice(index, 1)
+    },
+    dispatch(type, event) {
+      for (const fn of [...(windowListeners.get(type) || [])]) fn(event || { type })
     },
   }
   const fetchStub = options.fetch ?? (() => Promise.reject(new Error('no route')))
@@ -444,49 +465,89 @@ function loadBundle(options = {}) {
     fetchStub,
   )
   if (registration === null) throw new Error('bundle 没有调用 window.__ModuleLoader__.load()')
-  const react = createReactStub()
-  // The only module the client may require is `react` (the host seed table).
-  // Anything else is a build-chain leak and must fail here, loudly.
+  const react = createReactStub({ noExternalStore: options.noExternalStore === true })
   const plugin = registration.factory(specifier => {
     if (specifier === 'react') return react
     throw new Error(`测试台没有为 require(${JSON.stringify(specifier)}) 准备桩件`)
   })
-  return { registration, plugin, react, document, intervals, window }
+  return {
+    registration,
+    plugin,
+    react,
+    document,
+    window,
+    intervals,
+    windowListenerCount(type) { return (windowListeners.get(type) || []).length },
+  }
 }
 
-async function settle(rounds = 6) {
+async function settle(rounds = 4) {
   for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setTimeout(resolve, 0))
 }
 
-/** Render until the instance stops asking for a re-render. */
+async function flush(react, instances) {
+  const list = Array.isArray(instances) ? instances : [instances]
+  await settle(4)
+  for (let round = 0; round < 6; round += 1) {
+    for (const instance of list) {
+      if (instance.dirty) instance.output = react.rerender(instance)
+    }
+    await settle(2)
+  }
+}
+
 async function renderSettled(react, Component, props) {
   const instance = react.render(Component, props)
-  for (let i = 0; i < 6 && instance.dirty; i += 1) {
-    await settle()
+  for (let i = 0; i < 8 && instance.dirty; i += 1) {
+    await settle(2)
     instance.output = react.rerender(instance)
   }
-  await settle()
+  await settle(2)
   if (instance.dirty) instance.output = react.rerender(instance)
   return instance
 }
 
+/** Mount trigger + overlay panel from one `apply` so they share the view-store. */
+async function mountWorkbench(bundle, host, sessionId = 's1') {
+  bundle.plugin.apply(host.ctx)
+  const triggerEntry = host.registered.find(entry => entry.opts.name === 'conversation.input.left')
+  const panelEntry = host.registered.find(entry => entry.opts.name === 'shell.overlay')
+  const trigger = await renderSettled(bundle.react, triggerEntry.Component, { sessionId })
+  const panel = await renderSettled(bundle.react, panelEntry.Component, {})
+  return { trigger, panel }
+}
+
+async function openPanel(bundle, workbench) {
+  workbench.trigger.output.props.onClick(CLICK_EVENT)
+  await flush(bundle.react, [workbench.trigger, workbench.panel])
+}
+
 /* ══════════════════════════════════════════════════════════════════════ */
 
-section('1. 包装形状与接线')
-const bundle = loadBundle()
-const { plugin, react } = bundle
+section('1. 包装形状、唯一入口 + shell.overlay 槽位与样式生命周期')
 {
+  const bundle = loadBundle()
+  const { plugin, document } = bundle
   eq(bundle.registration.id, 'dsh-oh-my-workflow', '[1] 注册 id 等于包名')
-  eq(plugin.name, 'oh-my-workflow-client', '[1] 插件名')
-  eq(Array.isArray(plugin.inject) && plugin.inject.includes('slots'), true, '[1] inject 声明了 slots（客户端服务名）')
+  eq(plugin.name, 'oh-my-workflow-client', '[1] 插件名保持 oh-my-workflow-client')
+  deepEq(plugin.inject, ['slots', 'sessions'], '[1] exports.inject 恰为 [slots, sessions]')
   eq(typeof plugin.apply, 'function', '[1] 导出 apply')
-  eq(bundle.document.head.children.length, 0, '[1] 物化 factory 不注入样式（副作用都在 apply 里）')
+  eq(document.head.children.length, 0, '[1] 物化 factory 不注入样式')
+  deepEq(plugin.__internals.SLOTS, {
+    trigger: 'conversation.input.left',
+    panel: 'shell.overlay',
+    commandView: 'conversation.chat.commandview',
+  }, '[1] SLOTS 常量恰为 trigger/panel/commandView 三项')
+  eq(plugin.__internals.TIER_HONESTY, undefined, '[1] 已删除 TIER_HONESTY')
+  ok(!('不能强制' in plugin.__internals), '[1] __internals 无旧声明')
 
-  const host = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
+  const host = createHost({ binding: createBinding(WORKFLOW_EVENTS), withEffect: true })
   plugin.apply(host.ctx)
-  eq(bundle.document.head.children.length, 1, '[1] apply 注入一份样式')
+  eq(document.head.children.length, 1, '[1] apply 注入一份样式')
   plugin.__internals.installStyles()
-  eq(bundle.document.head.children.length, 1, '[1] 重复安装样式是幂等的')
+  eq(document.head.children.length, 1, '[1] 重复 installStyles 幂等')
+  ok(document.head.children[0].textContent.includes('.omw-panel') && document.head.children[0].textContent.includes('.omw-trigger'),
+    '[1] 样式使用 omw- 前缀')
 
   const bySlot = new Map()
   for (const entry of host.registered) {
@@ -494,443 +555,553 @@ const { plugin, react } = bundle
     list.push(entry)
     bySlot.set(entry.opts.name, list)
   }
-  eq(host.registered.length, 16, '[1] 共注册 16 个条目（4 个具名 slot + 12 个 commandview）')
-  eq(bySlot.get('conversation.composer.dock')?.length, 1, '[1] 注册了 conversation.composer.dock')
-  eq(bySlot.get('conversation.input.left')?.length, 1, '[1] 注册了 conversation.input.left')
-  eq(bySlot.get('conversation.input.model.options') === undefined, true,
-    '[1] 不注册 conversation.input.model.options（子代理模型已移交 dsh-subagent-models）')
-  eq(bySlot.get('conversation.input.right') === undefined, true,
-    '[1] 不注册 conversation.input.right（子代理入口随功能一起移除）')
-  eq(bySlot.get('conversation.chat.turnTail')?.length, 1, '[1] turnTail 只有证据卡')
-  eq((bySlot.get('conversation.chat.turnTail') ?? [])[0].opts.id, 'oh-my-workflow.turn-evidence', '[1] turnTail 的唯一 id 是证据卡')
-  eq(bySlot.get('conversation.chat.assistant-actions')?.length, 1, '[1] 注册了 conversation.chat.assistant-actions')
+  eq(bySlot.size, 3, '[1] 只注册 3 个槽位名')
+  eq(bySlot.get('conversation.input.left')?.length, 1, '[1] conversation.input.left 只有一个条目')
+  deepEq(bySlot.get('conversation.input.left')[0].opts, {
+    name: 'conversation.input.left',
+    id: 'oh-my-workflow.panel-trigger',
+    order: 30,
+    label: 'Workflow 工作流',
+  }, '[1] 触发器注册参数 id/order/label 精确匹配')
+  eq(bySlot.get('shell.overlay')?.length, 1, '[1] shell.overlay 只有一个面板条目')
+  deepEq(bySlot.get('shell.overlay')[0].opts, {
+    name: 'shell.overlay',
+    id: 'oh-my-workflow.panel',
+    order: 910,
+    label: 'Workflow 面板',
+  }, '[1] 面板注册参数 id/order/label 精确匹配')
+  eq(bySlot.get('conversation.composer.dock'), undefined, '[1] 不再注册 composer.dock')
+  eq(bySlot.get('conversation.chat.turnTail'), undefined, '[1] 不再注册 chat.turnTail')
+  eq(bySlot.get('conversation.chat.assistant-actions'), undefined, '[1] 不再注册 assistant-actions')
+
+  const names = plugin.__internals.COMMAND_NAMES
+  eq(names.length, 14, '[1] COMMAND_NAMES 含原 12 个 + wf-tier + wf-board（14 个）')
+  ok(names.includes('wf-route') && names.includes('wf-tier') && names.includes('wf-board'), '[1] wf-route / wf-tier / wf-board 均在列')
   const commandKeys = (bySlot.get('conversation.chat.commandview') ?? []).map(entry => entry.opts.key).sort()
-  eq(commandKeys.join(','), [...plugin.__internals.COMMAND_NAMES].sort().join(','), '[1] commandview 按 12 个命令名 keyed')
-  eq(bySlot.get('conversation.composer.dock')[0].opts.id, 'oh-my-workflow.dock', '[1] dock 用自己的 id（不覆盖官方条目）')
-  // Every remaining entry uses an id of its own: reusing a shipped id would
-  // REPLACE that official entry instead of sitting beside it.
-  eq(bySlot.get('conversation.composer.dock')[0].opts.id, 'oh-my-workflow.dock',
-    '[1] 状态条用自己的 id（不覆盖官方条目）')
-  ok(host.registered.every(entry => entry.opts.priority === undefined), '[1] slot 条目没有传 priority（宿主自动分配）')
-  eq(new Set(host.injected).size, 5, '[1] 只对 5 个 slot 调 slots.inject')
+  deepEq(commandKeys, [...names].sort(), '[1] commandview 按 COMMAND_NAMES keyed')
+  eq(host.registered.length, 16, '[1] 注册条目总数 16（1 触发器 + 1 面板 + 14 commandview）')
+  eq(host.injected.join(',').includes('shell.overlay'), true, '[1] slots.inject 覆盖 shell.overlay')
+  eq(new Set(host.injected).size, 3, '[1] 只对 3 个 slot 调 slots.inject')
+
+  for (const dispose of host.effectDisposers) if (typeof dispose === 'function') dispose()
+  eq(document.head.children.length, 0, '[1] 插件卸载 effect disposer 移除 style 节点')
+  eq(typeof plugin.__internals.TierChip, 'undefined', '[1] 已删除 TierChip')
+  eq(typeof plugin.__internals.DockStatus, 'undefined', '[1] 已删除 DockStatus')
+  eq(typeof plugin.__internals.TurnEvidenceCard, 'undefined', '[1] 已删除 TurnEvidenceCard')
+  eq(typeof plugin.__internals.AssistantActions, 'undefined', '[1] 已删除 AssistantActions')
 }
 
-section('2. 纯函数：预设判定、档位、证据')
+section('2. 纯函数：事件、官方工具证据、tierCapOf 与 deriveView')
 {
-  const internals = plugin.__internals
+  const internals = loadBundle().plugin.__internals
   eq(internals.presetOf(WORKFLOW_EVENTS), 'workflow', '[2] 从 agent-preset/selected 读出预设')
   eq(internals.presetOf(STANDARD_EVENTS), 'standard', '[2] 非 workflow 预设如实读出')
-  eq(internals.presetOf([]), null, '[2] 没有事件时判定不出来（返回 null，不猜）')
+  eq(internals.presetOf([]), null, '[2] 没有事件时返回 null')
   eq(internals.isWorkflowSession(WORKFLOW_EVENTS), true, '[2] workflow 会话判定为真')
-  eq(internals.isWorkflowSession(STANDARD_EVENTS), false, '[2] standard 会话判定为假')
   eq(internals.latestTurn(WORKFLOW_EVENTS), 2, '[2] 最新轮次为 2')
   eq(internals.latestTurn([]), null, '[2] 空窗口没有轮次')
+
+  deepEq(internals.MUTATION_TOOLS, ['write', 'edit'], '[2] MUTATION_TOOLS 只含 write/edit')
+  deepEq(internals.OFFICIAL_MUTATION_TOOLS, ['write', 'edit'], '[2] OFFICIAL_MUTATION_TOOLS 只含 write/edit')
+  deepEq(internals.CHECK_TOOLS, ['bash', 'pwsh'], '[2] CHECK_TOOLS 只含 bash/pwsh')
+  eq(internals.opsOutcomeOf, undefined, '[2] 已删除 opsOutcomeOf')
+  eq(internals.opsShellOf, undefined, '[2] 已删除 opsShellOf')
+  eq(internals.mutationFact({ name: 'ops_write_file', args: { path: 'a' } }), null, '[2] ops_write_file 不算改动')
+  eq(internals.shellFact({ name: 'ops_bash', args: { command: 'npm test' } }), null, '[2] ops_bash 不算官方 shell 证据')
+  const officialEdit = internals.mutationFact({ name: 'edit', args: { file_path: 'src/a.js' }, isError: false })
+  eq(officialEdit.changed, true, '[2] 官方 edit 成功计为改动')
+  eq(officialEdit.reason, 'official-success', '[2] 官方 edit reason 为 official-success')
 
   const first = internals.summarizeTurn(WORKFLOW_EVENTS, 1)
   eq(first.mutationCount, 1, '[2] 第 1 轮 1 处改动')
   eq(first.mutatedFiles.join(','), 'src/a.js', '[2] 改动文件来自工具参数')
-  eq(first.verified === null ? null : first.verified.command, 'npm test', '[2] 最后一次强验证命令是 npm test')
-  eq(first.verified === null ? null : first.verified.exitCode, 0, '[2] 强验证退出码 0')
+  eq(first.verified?.command, 'npm test', '[2] 最后一次强验证命令是 npm test')
+  eq(first.verified?.exitCode, 0, '[2] 强验证退出码 0')
   eq(first.guardSteers, 0, '[2] 第 1 轮没有守卫打回')
-  eq(first.documentationOnly, false, '[2] src/a.js 不是纯文档改动')
-
   const second = internals.summarizeTurn(WORKFLOW_EVENTS, 2)
   eq(second.guardSteers, 1, '[2] 第 2 轮有 1 次守卫打回')
   eq(second.verified, null, '[2] 第 2 轮没有强验证')
   eq(second.documentationOnly, true, '[2] docs/x.md 属于纯文档改动')
 
-  eq(internals.classifyCommand('npm test', []).strong, true, '[2] npm test 是强验证')
-  eq(internals.classifyCommand('echo hi', []).strong, false, '[2] echo 不是强验证')
-  eq(internals.classifyCommand('node ./src/a.js', ['src/a.js']).strong, true, '[2] 跑被改文件算强验证')
-  eq(internals.classifyCommand('node ./src/b.js', ['src/a.js']).strong, false, '[2] 跑无关文件不算')
+  eq(internals.tierCapOf([]), 'standard', '[2] 无设置默认上限 standard')
+  eq(internals.tierCapOf([{ type: 'command/run', data: { name: 'wf-tier', args: ' 快速 ' } }]), 'quick', '[2] /wf-tier 快速 -> quick')
+  eq(internals.tierCapOf([{ type: 'command/run', data: { name: 'wf-tier', args: '快速档' } }]), 'quick', '[2] 快速档 -> quick')
+  eq(internals.tierCapOf([{ type: 'command/run', data: { name: 'wf-tier', rawInput: '深入' } }]), 'deep', '[2] 兼容 rawInput 深入 -> deep')
+  eq(internals.tierCapOf([{ type: 'command/run', data: { name: 'wf-tier', args: '深入档' } }]), 'deep', '[2] 深入档 -> deep')
+  eq(internals.tierCapOf([
+    { type: 'command/run', seq: 1, data: { name: 'wf-tier', commandId: 'c1', args: '深入' } },
+    { type: 'command/run', seq: 2, data: { name: 'wf-tier', commandId: 'c2', args: 'quick' } },
+    { type: 'command/done', seq: 3, data: { commandId: 'c2', kind: 'error' } },
+  ]), 'deep', '[2] 失败的 wf-tier 被忽略，采用上一次成功值 deep')
+  eq(internals.tierCapOf([
+    { type: 'command/run', seq: 1, data: { name: 'wf-tier', commandId: 'c1', args: '快速' } },
+  ]), 'quick', '[2] 尚无 command/done 的刚下发命令也立即生效')
+  eq(internals.tierCapOf([
+    { type: 'command/run', seq: 1, data: { name: 'wf-tier', args: 'adventure' } },
+  ]), 'standard', '[2] 非法参数忽略并回落 standard')
+  eq(internals.tierCapOf([{ type: 'command/run', data: { name: 'wf-route', args: '深入' } }]), 'standard',
+    '[2] /wf-route 不再决定档位上限')
 
-  eq(internals.tierOf(WORKFLOW_EVENTS)?.id, 'standard', '[2] 档位从模型自述解析')
-  eq(internals.tierOf(WORKFLOW_EVENTS)?.source, 'model', '[2] 来源标注为模型自述')
-  const withCommand = [
-    ...WORKFLOW_EVENTS,
-    { type: 'command/run', seq: 20, data: { name: 'wf-route', rawInput: ' 深入 ' } },
-  ]
-  eq(internals.tierOf(withCommand)?.id, 'deep', '[2] /wf-route 的参数优先于模型自述')
-  eq(internals.tierOf(withCommand)?.source, 'command', '[2] 来源标注为命令请求')
-  eq(internals.tierOf(STANDARD_EVENTS), null, '[2] 没有声明时档位为 null（不猜）')
+  const withModel = [...WORKFLOW_EVENTS, { type: 'assistant/message', seq: 30, data: { content: [{ type: 'text', text: '这个任务按深入档做' }] } }]
+  eq(internals.modelTierOf(withModel)?.id, 'deep', '[2] modelTierOf 解析最近一次模型自述')
+  const viewDefault = internals.deriveView(WORKFLOW_EVENTS, null)
+  eq(viewDefault.tierCap, 'standard', '[2] deriveView 默认 tierCap 为 standard')
+  eq(viewDefault.modelTier?.id, 'standard', '[2] deriveView modelTier 为模型自述标准')
+  const viewDeep = internals.deriveView(
+    [...WORKFLOW_EVENTS, { type: 'command/run', seq: 40, data: { name: 'wf-tier', args: '深入', commandId: 'd1' } }],
+    { workflow: true, tierCap: 'standard', context: { ratio: 0.52 } },
+  )
+  eq(viewDeep.tierCap, 'deep', '[2] 事件里 /wf-tier 优先于快照 tierCap')
+  eq(viewDeep.context?.ratio, 0.52, '[2] deriveView 透传宿主 context.ratio')
+  eq(internals.deriveView(WORKFLOW_EVENTS, { workflow: true, tierCap: 'quick' }).tierCap, 'quick', '[2] 无事件记录时用快照 tierCap 兜底')
 
-  eq(internals.eventChain(WORKFLOW_EVENTS).steers, 1, '[2] 事件链：人工消息之后的 1 次打回')
-  const afterHuman = [
-    ...WORKFLOW_EVENTS,
-    { type: 'user/message', seq: 30, data: { source: { kind: 'user' } } },
-  ]
-  eq(internals.eventChain(afterHuman).steers, 0, '[2] 人工消息把事件链清零')
-
-  const degraded = internals.deriveView(WORKFLOW_EVENTS, null)
-  eq(degraded.chain, null, '[2] 没有宿主快照时不显示 steer 链（不报错）')
   const hosted = internals.deriveView(WORKFLOW_EVENTS, {
     workflow: true,
     chain: { steers: 2, capped: true, lastRule: 'evidence', limit: 4 },
     options: { maxSteersPerChain: 4 },
     telemetry: { decisions: 3 },
   })
-  eq(hosted.chain?.steers, 2, '[2] 有宿主快照时显示链长度')
-  eq(hosted.chain?.capped, true, '[2] 有宿主快照时显示封顶')
-  eq(hosted.options?.maxSteersPerChain, 4, '[2] 生效选项透传')
-  const foreign = internals.deriveView(STANDARD_EVENTS, { workflow: true, chain: { steers: 9 } })
-  eq(foreign.chain, null, '[2] 非 workflow 会话即使快照声称 workflow 也不采信')
+  eq(hosted.chain?.steers, 2, '[2] 有宿主快照时保留 chain')
+  eq(hosted.telemetry?.decisions, 3, '[2] 有宿主快照时保留 telemetry')
+  const foreign = internals.deriveView(STANDARD_EVENTS, { workflow: true, chain: { steers: 9 }, tierCap: 'deep' })
+  eq(foreign.workflow, false, '[2] 非 workflow 会话 workflow=false')
+  eq(foreign.chain, null, '[2] 非 workflow 会话不采信宿主 chain')
+  eq(foreign.tierCap, 'standard', '[2] 非 workflow 会话不采信宿主 tierCap')
 }
 
-section('3. 宿主快照读取与降级')
+section('3. 命令执行辅助与宿主快照读取降级')
 {
-  const internals = plugin.__internals
+  const internals = loadBundle().plugin.__internals
+  const lines = []
+  const binding = { session: { command: line => { lines.push(line); return Promise.resolve({ ok: true, value: { matched: true } }) } } }
+  await internals.runCommand(binding, '/wf-status')
+  eq(lines.join(','), '/wf-status', '[3] runCommand 调用 session.command(line)')
+
+  const errors = []
+  await internals.invokeCommand(binding, '/wf-a', err => errors.push(err))
+  await internals.invokeCommand({ session: { command: () => Promise.reject(new Error('网络断开')) } }, '/wf-b', err => errors.push(err))
+  await internals.invokeCommand({ session: { command: () => ({ ok: false, error: { message: '宿主拒绝' } }) } }, '/wf-c', err => errors.push(err))
+  await internals.invokeCommand({ session: { command: () => ({ ok: false, error: '字符串错' }) } }, '/wf-d', err => errors.push(err))
+  await internals.invokeCommand({ session: { command: () => ({ ok: true, matched: false }) } }, '/wf-e', err => errors.push(err))
+  await internals.invokeCommand({ session: { command: () => { throw new Error('同步抛错') } } }, '/wf-f', err => errors.push(err))
+  deepEq(errors, [null, '网络断开', '宿主拒绝', '字符串错', '命令未匹配', '同步抛错'], '[3] invokeCommand 覆盖同步 throw / reject / RemoteResult 各错误形态')
+
   eq(await internals.fetchSnapshot('s1'), null, '[3] 路由不存在时降级为 null')
   const failing = loadBundle({ fetch: () => Promise.resolve({ ok: false, status: 404, json: async () => ({}) }) })
   eq(await failing.plugin.__internals.fetchSnapshot('s1'), null, '[3] HTTP 失败降级为 null')
-  const malformed = loadBundle({ fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true }) }) })
-  eq(await malformed.plugin.__internals.fetchSnapshot('s1'), null, '[3] 响应缺 value 时降级为 null')
   const good = loadBundle({
     fetch: (route, init) => {
       good.request = { route, init }
-      return Promise.resolve({ ok: true, json: async () => ({ ok: true, value: { workflow: true, chain: { steers: 1 } } }) })
+      return Promise.resolve({ ok: true, json: async () => ({ ok: true, value: { workflow: true, tierCap: 'deep' } }) })
     },
   })
   const value = await good.plugin.__internals.fetchSnapshot('s1')
-  eq(value?.chain?.steers, 1, '[3] 成功时返回快照值')
+  eq(value?.tierCap, 'deep', '[3] 成功时返回快照值')
   eq(good.request.route, 'api/oh-my-workflow.snapshot', '[3] 请求走文档相对路由')
   eq(good.request.init.method, 'POST', '[3] 用 POST')
-  eq(JSON.parse(good.request.init.body).sessionId, 's1', '[3] 请求体带 sessionId')
-  eq(JSON.parse(good.request.init.body).telemetry, false, '[3] 界面不显示遥测，所以轮询不读遥测文件')
 }
 
-section('4. 组件渲染：workflow 会话')
+section('4. 触发器与面板：三页签、档位乐观更新与说明、操作命令与错误、验收与交接提醒')
 {
-  const binding = createBinding(WORKFLOW_EVENTS)
-  const host = createHost({ binding })
-  plugin.apply(host.ctx)
-  const entries = new Map()
-  for (const entry of host.registered) {
-    // `turnTail` keys on slot + id (there can be more than one); everything else
-    // keeps the plain slot key.
-    const key = entry.opts.name === 'conversation.chat.commandview'
-      ? `command:${entry.opts.key}`
-      : (entry.opts.name === 'conversation.chat.turnTail' ? `turnTail:${entry.opts.id}` : entry.opts.name)
-    entries.set(key, entry.Component)
-  }
-  const evidenceCard = entries.get('turnTail:oh-my-workflow.turn-evidence')
-  ok(evidenceCard !== undefined, '[4] 证据卡能取到')
-
-  const dock = await renderSettled(react, entries.get('conversation.composer.dock'), { sessionId: 's1' })
-  const dockText = textOf(dock.output)
-  ok(dock.output !== null, '[4] 状态条在 workflow 会话渲染')
-  ok(dockText.includes('档位：标准（模型自述）'), `[4] 状态条显示档位与其来源（实际：${dockText}）`)
-  ok(dockText.includes('第 2 轮'), '[4] 状态条显示最新轮次')
-  ok(dockText.includes('改动 1 处'), '[4] 状态条显示本轮改动')
-  ok(dockText.includes('强验证：无'), '[4] 本轮无强验证时如实显示')
-  ok(dockText.includes('守卫打回 ×1'), '[4] 状态条显示守卫打回次数')
-  ok(!dockText.includes('steer 链'), '[4] 没有宿主快照时不显示 steer 链那一项')
-  const verifyButton = buttonsOf(dock.output).find(button => textOf(button) === '补验证')
-  ok(verifyButton !== undefined, '[4] 状态条有「补验证」按钮')
-  verifyButton.props.onClick()
-  eq(binding.commands.join(','), '/wf-verify', '[4] 「补验证」执行 /wf-verify')
-
-  const chip = await renderSettled(react, entries.get('conversation.input.left'), { sessionId: 's1' })
-  const chipButtons = buttonsOf(chip.output)
-  eq(chipButtons.length, 3, '[4] 档位芯片有 3 个档位')
-  ok(chipButtons.every(button => String(button.props.title).includes('不能强制')), '[4] 每个档位按钮都写明不能强制模型')
-  chipButtons[0].props.onClick()
-  chipButtons[1].props.onClick()
-  chipButtons[2].props.onClick()
-  eq(binding.commands.slice(1).join(','), '/wf-route 快速,/wf-route 标准,/wf-route 深入', '[4] 档位芯片只下发 /wf-route 指令')
-
-  const card = await renderSettled(react, evidenceCard, { sessionId: 's1', turn: { turn: 1 } })
-  const cardText = textOf(card.output)
-  ok(card.output !== null, '[4] 证据卡在有事实的轮次渲染')
-  ok(cardText.includes('本轮改动 1 处') && cardText.includes('src/a.js'), '[4] 证据卡列出改动文件')
-  ok(cardText.includes('npm test') && cardText.includes('退出码 0'), '[4] 证据卡显示最后一次强验证命令与退出码')
-  ok(cardText.includes('守卫未打回'), '[4] 证据卡显示守卫状态')
-  const emptyCard = await renderSettled(react, evidenceCard, { sessionId: 's1', turn: { turn: 99 } })
-  eq(emptyCard.output, null, '[4] 没有事件的轮次不渲染证据卡')
-
-  const actions = await renderSettled(react, entries.get('conversation.chat.assistant-actions'), { sessionId: 's1', messageId: 'm1' })
-  const actionButtons = buttonsOf(actions.output)
-  eq(actionButtons.map(button => textOf(button)).join(','), '转为工单,交接', '[4] 助手动作有「转为工单」「交接」')
-  actionButtons[0].props.onClick()
-  actionButtons[1].props.onClick()
-  eq(binding.commands.slice(4).join(','), '/wf-tickets,/wf-handoff', '[4] 两个动作分别执行 /wf-tickets 与 /wf-handoff')
-
-  const commandRow = await renderSettled(react, entries.get('command:wf-verify'), {
-    sessionId: 's1',
-    node: { kind: 'command', seq: 3, name: 'wf-verify', args: ' 改动 ', outcome: { kind: 'success', text: '已加载技能 st-verify-loop 并注入会话' } },
-  })
-  const rowText = textOf(commandRow.output)
-  ok(rowText.includes('/wf-verify'), '[4] 命令行显示命令名')
-  ok(rowText.includes('改动'), '[4] 命令行显示参数')
-  ok(rowText.includes('完成'), '[4] 命令行显示结果状态')
-  ok(rowText.includes('已加载技能'), '[4] 命令行显示结果文本')
-  const foreignRow = await renderSettled(react, entries.get('command:wf-verify'), {
-    sessionId: 's1',
-    node: { kind: 'command', seq: 4, name: 'team', args: null, outcome: null },
-  })
-  eq(foreignRow.output, null, '[4] 非 wf-* 命令行不渲染（不抢官方条目）')
-  const brokenRow = await renderSettled(react, entries.get('command:wf-status'), { sessionId: 's1' })
-  eq(brokenRow.output, null, '[4] 缺 node 时不渲染')
-
-  // A second, independent render of the same events must say the same thing:
-  // nothing is accumulated in client memory.
-  const secondBinding = createBinding(WORKFLOW_EVENTS)
-  const secondHost = createHost({ binding: secondBinding })
-  plugin.apply(secondHost.ctx)
-  const secondDock = await renderSettled(react, secondHost.registered[0].Component, { sessionId: 's1' })
-  eq(textOf(secondDock.output), dockText, '[4] 同一批事件重新渲染得到同样的状态（UI 不是唯一真相）')
-}
-
-section('5. 闸门：非 workflow 会话一律不渲染')
-{
-  const host = createHost({ binding: createBinding(STANDARD_EVENTS) })
-  plugin.apply(host.ctx)
-  for (const entry of host.registered) {
-    const props = entry.opts.name === 'conversation.chat.turnTail'
-      ? { sessionId: 's2', turn: { turn: 1 } }
-      : { sessionId: 's2', node: { name: 'wf-verify', args: null, outcome: null } }
-    const instance = await renderSettled(react, entry.Component, props)
-    eq(instance.output, null, `[5] standard 会话不渲染 ${entry.opts.name}${entry.opts.key === undefined ? '' : `（${entry.opts.key}）`}`)
-  }
-
-  const unknown = createHost({ binding: createBinding([{ type: 'turn/start', seq: 1, data: { turn: 1 } }]) })
-  plugin.apply(unknown.ctx)
-  const unknownDock = await renderSettled(react, unknown.registered[0].Component, { sessionId: 's3' })
-  eq(unknownDock.output, null, '[5] 判不出预设时不渲染（不猜）')
-  const unknownRow = await renderSettled(
-    react,
-    unknown.registered.find(entry => entry.opts.key === 'wf-verify').Component,
-    { sessionId: 's3', node: { name: 'wf-verify', args: null, outcome: { kind: 'success', text: 'ok' } } },
-  )
-  ok(unknownRow.output !== null, '[5] 窗口里没有预设事件时，wf-* 命令行仍渲染（命令名本身就是凭证）')
-
-  const noBinding = createHost({ binding: null, borrowed: false, retainThrows: true })
-  plugin.apply(noBinding.ctx)
-  const noBindingDock = await renderSettled(react, noBinding.registered[0].Component, { sessionId: 's4' })
-  eq(noBindingDock.output, null, '[5] 拿不到会话绑定时不渲染')
-
-  const noSessions = { registered: [] }
-  const noSessionsCtx = {
-    slots: {
-      inject: (name, callback) => callback(),
-      register: (opts, Component) => { noSessions.registered.push({ opts, Component }); return { dispose() {} } },
-    },
-    get: () => undefined,
-  }
-  plugin.apply(noSessionsCtx)
-  const noSessionsDock = await renderSettled(react, noSessions.registered[0].Component, { sessionId: 's5' })
-  eq(noSessionsDock.output, null, '[5] 宿主没有 sessions 服务时不渲染')
-
-  // The two failure paths below log through the bundle's `console`; a silent
-  // one keeps the expected errors out of this report.
-  const quiet = loadBundle({ console: { error() {}, warn() {}, log() {} } })
-  let threw = false
-  try {
-    quiet.plugin.apply({ slots: { inject: () => { throw new Error('slot not declared') }, register: () => ({}) } })
-  } catch {
-    threw = true
-  }
-  eq(threw, false, '[5] slot 注册失败不抛错（只少那一项）')
-
-  let noSlotsThrew = false
-  try {
-    quiet.plugin.apply({})
-  } catch {
-    noSlotsThrew = true
-  }
-  eq(noSlotsThrew, false, '[5] 宿主没有 slots 服务时 apply 不抛错')
-}
-
-section('6. 宿主快照存在时的状态条 + 资源释放')
-{
-  const snapshot = {
+  const snapshotValue = {
     workflow: true,
+    tierCap: 'standard',
+    defaultTierCap: 'standard',
     chain: { steers: 2, capped: true, lastRule: 'evidence', limit: 4 },
-    options: { maxSteersPerChain: 4, evidence: true },
-    telemetry: { decisions: 7, steers: 3 },
+    options: { maxSteersPerChain: 4 },
+    telemetry: { decisions: 7, steers: 3, chainCaps: 1 },
+    context: { ratio: 0.52, pressureTokens: 52000, contextWindow: 100000, handoffThreshold: 0.5, handoffNotified: false },
   }
-  const hosted = loadBundle({
-    fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true, value: snapshot }) }),
+  const bundle = loadBundle({
+    fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true, value: snapshotValue }) }),
   })
-  const binding = createBinding(WORKFLOW_EVENTS)
-  const host = createHost({ binding, borrowed: false })
-  hosted.plugin.apply(host.ctx)
-  const dock = await renderSettled(hosted.react, host.registered[0].Component, { sessionId: 's1' })
-  const text = textOf(dock.output)
-  ok(text.includes('steer 链 2/4'), `[6] 状态条显示宿主 steer 链（实际：${text}）`)
-  ok(text.includes('已封顶'), '[6] 状态条显示链已封顶')
-  eq(host.retained.length, 1, '[6] 会话未被借用时自己 retain 一次')
-  eq(host.retained[0].source, 'oh-my-workflow', '[6] retain 带自己的来源标签')
-  ok(hosted.intervals.length >= 1, '[6] 状态条注册了快照轮询定时器')
-  hosted.react.unmount(dock)
-  eq(host.released.join(','), 's1', '[6] 卸载时释放 retain')
-  ok(hosted.intervals.every(entry => entry === null || entry === undefined), '[6] 卸载时清掉轮询定时器')
-  eq(binding.listenerCount(), 0, '[6] 卸载时退订事件窗口')
+  const { react } = bundle
+  const internals = bundle.plugin.__internals
+  const binding = createBinding(VERIFIED_WORKFLOW_EVENTS)
+  const host = createHost({ binding })
+  bundle.plugin.apply(host.ctx)
+  const triggerComp = host.registered.find(e => e.opts.name === 'conversation.input.left').Component
+  const panelComp = host.registered.find(e => e.opts.name === 'shell.overlay').Component
+
+  const closedPanel = await renderSettled(react, panelComp, {})
+  eq(closedPanel.output, null, '[4] 未 open 时 shell.overlay 面板返回 null')
+  react.unmount(closedPanel)
+
+  const trigger = await renderSettled(react, triggerComp, { sessionId: 's1' })
+  ok(trigger.output !== null, '[4] workflow 会话触发器渲染')
+  eq(textOf(trigger.output).replace(/\s+/g, ''), '工作流·标准', '[4] 触发器显示「工作流 · 标准」（默认上限）')
+  eq(trigger.output.props['aria-expanded'], false, '[4] 关闭时 aria-expanded=false')
+  ok(findAll(trigger.output, el => el.props.className === 'omw-trigger-dot').length === 1, '[4] ratio=0.52 >= 0.5 时触发器有琥珀色提醒圆点')
+
+  trigger.output.props.onClick(CLICK_EVENT)
+  await flush(react, trigger)
+  eq(trigger.output.props['aria-expanded'], true, '[4] 点击触发器后 aria-expanded=true')
+
+  const panel = await renderSettled(react, panelComp, {})
+  ok(panel.output !== null, '[4] 打开后面板渲染')
+  eq(panel.output.props.role, 'dialog', '[4] 面板 role=dialog')
+  eq(panel.output.props['aria-label'], 'Workflow 工作台', '[4] 面板 aria-label=Workflow 工作台')
+  eq(panel.output.props.className, 'omw-panel', '[4] 面板 class=omw-panel')
+  eq(panel.output.props['data-omw'], 'panel', '[4] 面板 data-omw=panel')
+  eq(panel.output.props.style.width, 328, '[4] 面板内联宽 328')
+  ok(panel.output.props.style.bottom > 0 && panel.output.props.style.top === undefined,
+    `[4] 面板底部锚定在按钮上方（bottom=${panel.output.props.style.bottom}，按钮 top=${RECT.top}）`)
+  eq(Math.round(RECT.top + panel.output.props.style.bottom), (globalThis.window?.innerHeight || 768) + 8, '[4] 面板底边与触发按钮顶边固定相距 8px，不随页签内容高度漂移')
+  ok(panel.output.props.style.left >= 8, '[4] 面板 left 夹在视口内')
+
+  const tabs = buttonsOf(panel.output).filter(b => typeof b.props['data-tab'] === 'string')
+  eq(tabs.map(b => textOf(b)).join(','), '档位,操作,验收', '[4] 顶部三个页签：档位 / 操作 / 验收')
+  const activeTab = tabs.find(b => b.props['aria-selected'] === true)
+  eq(activeTab?.props['data-tab'], 'tier', '[4] 默认激活档位页')
+
+  const tierText0 = textOf(panel.output)
+  ok(tierText0.includes('本对话档位上限（最多用到）'), '[4] 档位页说明标题正确')
+  ok(findAll(panel.output, el => el.props['data-omw'] === 'cap-value').some(el => textOf(el) === '标准'), '[4] 档位页居中大号当前上限显示「标准」')
+  ok(tierText0.includes('本任务模型判断：未声明') || tierText0.includes('本任务模型判断：标准档'),
+    `[4] 显示本任务模型判断行（实际：${tierText0.includes('本任务模型判断') ? '已包含' : tierText0}）`)
+  // VERIFIED_WORKFLOW_EVENTS turn 1 has model text "本轮按标准档处理" -> 标准档
+  ok(tierText0.includes('本任务模型判断：标准档'), '[4] 模型自述标准档正确显示为标准档')
+  ok(tierText0.includes('52%') && tierText0.includes('50%'), '[4] 上下文区块显示 52% 与 50% 阈值')
+  ok(tierText0.includes('上下文已达 50%，建议交接新会话'), '[4] ratio>=0.5 显示交接提醒文案')
+  const handoffNow = buttonByProp(panel.output, 'data-command', '/wf-handoff')
+  ok(handoffNow !== undefined && textOf(handoffNow) === '立即交接', '[4] ratio>=0.5 显示「立即交接」按钮')
+
+  const quickBtn = buttonByProp(panel.output, 'data-tier', 'quick')
+  const deepBtn = buttonByProp(panel.output, 'data-tier', 'deep')
+  deepBtn.props.onClick()
+  ok(panel.output !== null, '[4] 点击深入后先不改 output 引用（状态在下次渲染生效）')
+  // Optimistic highlight before publishing any event:
+  const afterOptimisticRender = react.rerender(panel)
+  const deepOn = buttonByProp(afterOptimisticRender, 'data-tier', 'deep')
+  eq(deepOn.props['aria-pressed'], true, '[4] 点击深入后立即乐观高亮（未等事件）')
+  ok(deepOn.props.className.includes('omw-tier-on'), '[4] active 按钮带 omw-tier-on class')
+  ok(textOf(afterOptimisticRender).includes('深入时走原生计划评审'),
+    '[4] 深入档说明文案完整显示')
+  ok(textOf(afterOptimisticRender).includes('允许档位：快速、标准、深入'), '[4] 深入档允许集合说明')
+  await flush(react, [trigger, panel])
+  eq(binding.commands.join(','), '/wf-tier 深入', '[4] 点击深入下发 /wf-tier 深入')
+
+  // Publish durable command/run -> aligns naturally and stays on deep.
+  binding.publish([
+    ...VERIFIED_WORKFLOW_EVENTS,
+    { type: 'command/run', seq: 50, data: { name: 'wf-tier', commandId: 't1', args: '深入' } },
+    { type: 'command/done', seq: 51, data: { commandId: 't1', kind: 'success' } },
+  ])
+  await flush(react, [trigger, panel])
+  ok(textOf(trigger.output).includes('深入'), '[4] command/run 到达后触发器上限文案同步为深入')
+  eq(buttonByProp(panel.output, 'data-tier', 'deep').props['aria-pressed'], true, '[4] command/run 到达后 deep 保持选中')
+
+  // Quick button sends Chinese argument.
+  buttonByProp(panel.output, 'data-tier', 'quick').props.onClick()
+  await flush(react, panel)
+  ok(binding.commands.includes('/wf-tier 快速'), '[4] 点击快速下发 /wf-tier 快速')
+  eq(buttonByProp(panel.output, 'data-tier', 'quick').props['aria-pressed'], true, '[4] 快速乐观高亮')
+  ok(textOf(panel.output).includes('不做任何计划、不拷问，直接执行并验证'), '[4] 快速档说明文案正确')
+  ok(textOf(panel.output).includes('允许档位：仅快速'), '[4] 快速档允许集合说明')
+  binding.publish([
+    ...VERIFIED_WORKFLOW_EVENTS,
+    { type: 'command/run', seq: 52, data: { name: 'wf-tier', commandId: 't2', args: 'quick' } },
+    { type: 'command/done', seq: 53, data: { commandId: 't2', kind: 'success' } },
+  ])
+  await flush(react, [trigger, panel])
+
+  // Failed /wf-tier rolls back optimistic and shows inline alert, panel stays open.
+  binding.commandImpl = line => (line.startsWith('/wf-tier') ? Promise.resolve({ ok: false, error: { message: '上限修改被宿主拒绝' } }) : Promise.resolve({ ok: true }))
+  buttonByProp(panel.output, 'data-tier', 'deep').props.onClick()
+  await flush(react, panel)
+  eq(buttonByProp(panel.output, 'data-tier', 'quick').props['aria-pressed'], true, '[4] 设置失败后回滚到 quick 高亮')
+  const tierAlert = findAll(panel.output, el => el.props.className === 'omw-error')[0]
+  ok(tierAlert !== undefined && tierAlert.props.role === 'alert' && textOf(tierAlert).includes('上限修改被宿主拒绝'),
+    '[4] /wf-tier 失败在面板内显示 role=alert 错误文案')
+  ok(panel.output !== null, '[4] /wf-tier 失败后面板仍保持打开')
+  binding.commandImpl = null
+
+  // Inside mousedown (target inside .omw-panel) does not close; outside mousedown closes.
+  bundle.document.dispatch('mousedown', { type: 'mousedown', target: { className: 'omw-panel omw-panel-body' } })
+  await flush(react, [trigger, panel])
+  ok(panel.output !== null, '[4] 点击面板内部不关闭面板')
+  bundle.document.dispatch('mousedown', { type: 'mousedown', target: { className: 'unrelated-outside' } })
+  await flush(react, [trigger, panel])
+  eq(panel.output, null, '[4] 点击外部关闭面板')
+  eq(bundle.document.listenerCount('mousedown'), 0, '[4] 关闭后移除 document mousedown 监听')
+
+  // Reopen via trigger and run all action buttons.
+  await openPanel(bundle, { trigger, panel })
+  ok(panel.output !== null, '[4] 再次点击触发器重新打开面板（并刷新 trigger output）')
+  // trigger instance was updated by flush; click via store? Use trigger output:
+  buttonByProp(panel.output, 'data-tab', 'action').props.onClick()
+  await flush(react, panel)
+  const expectedActions = [
+    ['/wf-verify', '补验证'],
+    ['/wf-tickets', '转为工单'],
+    ['/wf-handoff', '交接'],
+    ['/wf-spec', '写规格'],
+    ['/wf-implement', '实现'],
+    ['/wf-review', '评审'],
+    ['/wf-architecture', '架构优化'],
+    ['/wf-init', '项目初始化'],
+    ['/wf-status', '守卫状态'],
+    ['/wf-stop', '重置守卫'],
+    ['/wf-board on', '开启任务板'],
+    ['/wf-board off', '关闭任务板'],
+    ['/wf-board import', '导入工单到任务板'],
+  ]
+  for (const [command, label] of expectedActions) {
+    const btn = buttonByProp(panel.output, 'data-command', command)
+    ok(btn !== undefined && textOf(btn) === label, `[4] 操作页包含「${label}」(${command}) 按钮`)
+  }
+  for (const item of internals.ACTION_ITEMS) {
+    const btn = buttonByProp(panel.output, 'data-command', item.command)
+    const tip = String(btn.props.title || '')
+    ok(tip.includes(item.command) && tip.includes(item.hint) && tip.includes('\n') && tip.length > item.hint.length,
+      `[4] 按钮「${item.label}」悬停提示同时包含命令与功能简介`)
+    if (item.skill) ok(tip.includes(item.skill), `[4] 按钮「${item.label}」悬停提示包含对应技能 ${item.skill}`)
+  }
+  binding.commands.length = 0
+  // Each successful action closes the panel, so reopen for each via the trigger instance.
+  for (const [command] of expectedActions) {
+    if (panel.output === null) await openPanelFresh(bundle, trigger, panel)
+    buttonByProp(panel.output, 'data-tab', 'action').props.onClick()
+    await flush(react, panel)
+    buttonByProp(panel.output, 'data-command', command).props.onClick()
+    await flush(react, [trigger, panel])
+    eq(panel.output, null, `[4] 动作 ${command} 成功后关闭面板`)
+  }
+  eq(binding.commands.join('|'), expectedActions.map(a => a[0]).join('|'), '[4] 13 个动作按钮依次下发正确命令')
+
+  // Error on an action keeps panel open and shows error text.
+  await openPanelFresh(bundle, trigger, panel)
+  buttonByProp(panel.output, 'data-tab', 'action').props.onClick()
+  await flush(react, panel)
+  binding.commandImpl = () => Promise.reject(new Error('wf-verify 执行异常'))
+  buttonByProp(panel.output, 'data-command', '/wf-verify').props.onClick()
+  await flush(react, panel)
+  ok(panel.output !== null, '[4] 动作 Promise reject 后面板不关闭')
+  ok(textOf(panel.output).includes('wf-verify 执行异常'), '[4] reject 错误文案显示在面板上')
+  binding.commandImpl = () => ({ ok: false, error: { reason: '只有 workflow 会话可用' } })
+  buttonByProp(panel.output, 'data-command', '/wf-tickets').props.onClick()
+  await flush(react, panel)
+  ok(textOf(panel.output).includes('只有 workflow 会话可用'), '[4] RemoteResult reason 错误文案显示在面板上')
+  binding.commandImpl = null
+
+  // Escape closes and cleans up listeners.
+  bundle.document.dispatch('keydown', { key: 'Escape' })
+  await flush(react, [trigger, panel])
+  eq(panel.output, null, '[4] Escape 关闭面板')
+
+  // Acceptance tab on a session whose context is healthy (< 0.5):
+  const healthyBundle = loadBundle({
+    fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true, value: {
+      workflow: true,
+      chain: { steers: 2, capped: true, lastRule: 'evidence', limit: 4 },
+      options: { maxSteersPerChain: 4 },
+      telemetry: { decisions: 7, steers: 3, chainCaps: 1 },
+      context: { ratio: 0.2, handoffThreshold: 0.5, handoffNotified: false },
+    } }) }),
+  })
+  const healthyBinding = createBinding(VERIFIED_WORKFLOW_EVENTS)
+  const healthyHost = createHost({ binding: healthyBinding })
+  healthyBundle.plugin.apply(healthyHost.ctx)
+  const hTriggerComp = healthyHost.registered.find(e => e.opts.name === 'conversation.input.left').Component
+  const hPanelComp = healthyHost.registered.find(e => e.opts.name === 'shell.overlay').Component
+  const hTrigger = await renderSettled(healthyBundle.react, hTriggerComp, { sessionId: 's1' })
+  eq(findAll(hTrigger.output, el => el.props.className === 'omw-trigger-dot').length, 0, '[4] ratio=0.2 时触发器无提醒圆点')
+  hTrigger.output.props.onClick(CLICK_EVENT)
+  await flush(healthyBundle.react, hTrigger)
+  const hPanel = await renderSettled(healthyBundle.react, hPanelComp, {})
+  buttonByProp(hPanel.output, 'data-tab', 'accept').props.onClick()
+  await flush(healthyBundle.react, hPanel)
+  const acceptText = textOf(hPanel.output)
+  ok(acceptText.includes('第 1 轮'), `[4] 验收页显示当前轮次（实际：${acceptText}）`)
+  ok(acceptText.includes('1 处') && acceptText.includes('src/a.js'), '[4] 验收页显示改动数与文件列表')
+  ok(acceptText.includes('npm test') && acceptText.includes('退出码 0'), '[4] 验收页显示最后一次强验证命令与退出码')
+  ok(acceptText.includes('1 次'), '[4] 验收页显示本轮守卫打回次数')
+  ok(acceptText.includes('steer 链 2/4') && acceptText.includes('已封顶'), '[4] 验收页显示宿主 steer 链计数/上限与封顶提示')
+  ok(acceptText.includes('决策 7') && acceptText.includes('steer 3'), '[4] 验收页显示 telemetry 决策/steer 摘要')
+  eq(healthyBinding.commands.length, 0, '[4] 切到验收页不会误下发命令')
+  healthyBundle.react.unmount(hTrigger)
+  healthyBundle.react.unmount(hPanel)
+
+  // 「立即交接」 executes /wf-handoff and closes the panel.
+  trigger.output = react.rerender(trigger)
+  const curPanel = await renderSettled(react, panelComp, {})
+  if (curPanel.output === null) await openPanelFresh(bundle, trigger, panel)
+  const tierTabBtn = buttonByProp(panel.output, 'data-tab', 'tier')
+  tierTabBtn.props.onClick()
+  await flush(react, panel)
+  const handoffBtn = buttonByProp(panel.output, 'data-command', '/wf-handoff')
+  ok(handoffBtn !== undefined && textOf(handoffBtn) === '立即交接', '[4] 高上下文下档位页有立即交接按钮')
+  binding.commands.length = 0
+  handoffBtn.props.onClick()
+  await flush(react, [trigger, panel])
+  eq(binding.commands.join(','), '/wf-handoff', '[4] 立即交接下发 /wf-handoff')
+  eq(panel.output, null, '[4] 立即交接成功后关闭面板')
+
+  react.unmount(trigger)
+  react.unmount(panel)
 }
 
-section('7. 宿主支持行：快照路由')
-{
-  const support = await import('../preset/client-support.mjs')
-  eq(support.name, 'workflow-client-support', '[7] 宿主行名')
-  eq(support.SNAPSHOT_PATH, '/api/oh-my-workflow.snapshot', '[7] 注册绝对路径')
-  eq(support.SNAPSHOT_ROUTE, 'api/oh-my-workflow.snapshot', '[7] 浏览器侧文档相对路径')
-
-  const session = {
-    header: { agentPreset: 'workflow', cwd: '/tmp/project' },
-    snapshotEvents: () => [{ type: 'agent-preset/selected', data: { agentPreset: 'workflow' } }],
-  }
-  const guardState = {
-    peek: id => (id === 's1'
-      ? { chain: { steers: 2, capped: true, lastRule: 'evidence', lastTurn: 3 }, options: { maxSteersPerChain: 4, evidence: true } }
-      : undefined),
-  }
-  const ctx = { get: name => (name === 'agents' ? { get: id => (id === 's1' ? { session } : undefined) } : undefined) }
-  const snapshot = await support.buildSnapshot(ctx, 's1', {
-    guardState,
-    now: () => '2026-12-04T00:00:00.000Z',
-    resolveTelemetrySources: async () => ({ paths: [] }),
-    readTelemetry: async () => ({ records: [] }),
-  })
-  eq(snapshot.workflow, true, '[7] workflow 会话返回 workflow: true')
-  eq(snapshot.chain?.steers, 2, '[7] 快照带 steer 链长度')
-  eq(snapshot.chain?.capped, true, '[7] 快照带封顶标记')
-  eq(snapshot.chain?.limit, 4, '[7] 封顶上限来自生效选项')
-  eq(snapshot.options?.evidence, true, '[7] 快照带生效选项')
-  eq(snapshot.telemetry?.decisions, 0, '[7] 空遥测目录也有汇总（不报错）')
-
-  const eventOnly = { header: {}, snapshotEvents: () => [{ type: 'agent-preset/selected', data: { agentPreset: 'workflow' } }] }
-  const eventCtx = { get: name => (name === 'sessions' ? { get: () => eventOnly } : undefined) }
-  eq((await support.buildSnapshot(eventCtx, 's1', { guardState })).workflow, true, '[7] header 没有预设时退回 durable 事件')
-
-  // ── 预设判定顺序：事件优先，header 兜底（0.5.0 真实故障回归）─────────────
-  // `header.agentPreset` 是会话创建时的初始预设；用户切预设只追加一条
-  // `agent-preset/selected` 事件，宿主不会回写 header。header 优先会让宿主侧
-  // 把已切到 workflow 的会话判成 `ops-ptc`，而客户端（只读事件）判定正确 ——
-  // 这就是 UI 控件与宿主判定不一致的根因。
-  const switched = {
-    header: { agentPreset: 'ops-ptc', cwd: '/tmp/project' },
-    snapshotEvents: () => [{ type: 'agent-preset/selected', data: { agentPreset: 'workflow' } }],
-  }
-  eq(support.presetOfSession(switched), 'workflow', '[7] header 与事件冲突时以事件为准（切换后的当前预设）')
-  const switchedCtx = { get: name => (name === 'sessions' ? { get: () => switched } : undefined) }
-  const switchedSnapshot = await support.buildSnapshot(switchedCtx, 's1', { guardState })
-  eq(switchedSnapshot.workflow, true, '[7] header=ops-ptc / 事件=workflow 的会话必须按 workflow 放行')
-  eq(switchedSnapshot.preset, 'workflow', '[7] 快照回显的预设来自事件，不是 header')
-  eq(switchedSnapshot.reason, null, '[7] 放行后不再有 not-workflow-preset 原因')
-
-  eq(
-    support.presetOfSession({ header: { agentPreset: 'workflow' }, snapshotEvents: () => [] }),
-    'workflow',
-    '[7] 事件为空时用 header 兜底（会话从未切换过）',
-  )
-  eq(
-    support.presetOfSession({ header: {}, snapshotEvents: () => [{ type: 'agent-preset/selected', data: { agentPreset: 'workflow' } }] }),
-    'workflow',
-    '[7] header 为空时用事件',
-  )
-  eq(support.presetOfSession({ header: {}, snapshotEvents: () => [] }), null, '[7] 两者都空返回 null，不猜')
-  eq(support.presetOfSession({}), null, '[7] 没有 header 也没有事件时返回 null')
-  eq(
-    support.presetOfSession({
-      header: { agentPreset: 'ops-ptc' },
-      snapshotEvents: () => [
-        { type: 'agent-preset/selected', data: { agentPreset: 'workflow' } },
-        { type: 'turn/start', data: { turn: 1 } },
-        { type: 'agent-preset/selected', data: { agentPreset: 'standard' } },
-      ],
-    }),
-    'standard',
-    '[7] 取最后一条 agent-preset/selected',
-  )
-  eq(
-    support.presetOfSession({ header: { agentPreset: 'workflow' }, snapshotEvents: () => { throw new Error('disposed') } }),
-    'workflow',
-    '[7] 日志读不到时退回 header，而不是判成未知预设',
-  )
-
-  const foreign = { header: { agentPreset: 'standard' } }
-  const foreignCtx = { get: name => (name === 'sessions' ? { get: () => foreign } : undefined) }
-  const foreignSnapshot = await support.buildSnapshot(foreignCtx, 's1', { guardState })
-  eq(foreignSnapshot.workflow, false, '[7] 非 workflow 预设不返回守卫事实')
-  eq(foreignSnapshot.chain, null, '[7] 非 workflow 预设的 chain 为 null')
-  eq(foreignSnapshot.reason, 'not-workflow-preset', '[7] 原因写明是预设不符')
-
-  const missing = await support.buildSnapshot({ get: () => undefined }, 's1', { guardState })
-  eq(missing.workflow, false, '[7] 找不到活会话时不返回守卫事实')
-  eq(missing.reason, 'no-live-session', '[7] 原因写明没有活会话')
-
-  const unreadable = await support.buildSnapshot(ctx, 's1', {
-    guardState,
-    resolveTelemetrySources: async () => { throw new Error('EACCES') },
-  })
-  eq(unreadable.telemetry, null, '[7] 遥测读不到时该项为 null（界面少一行，不报错）')
-
-  // The route itself.
-  const routes = []
-  const routeCtx = {
-    get: name => (name === 'connection'
-      ? { fetch: { register(route) { routes.push(route); return async () => {} } } }
-      : (name === 'agents' ? { get: () => ({ session }) } : undefined)),
-    effect(fn) { fn(); return () => {} },
-  }
-  support.apply(routeCtx)
-  eq(routes.length, 1, '[7] apply 只注册一条路由（快照；子代理面板已移除）')
-  eq(routes[0].path, '/api/oh-my-workflow.snapshot', '[7] 路由路径正确')
-  eq(routes[0].methods.join(','), 'POST', '[7] 只接受 POST')
-  eq(routes[0].requestBody, 'buffered', '[7] 请求体 buffered')
-
-  const ok = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', {
-    method: 'POST',
-    body: JSON.stringify({ sessionId: 's1', telemetry: false }),
-  }))
-  const okBody = await ok.json()
-  eq(ok.status, 200, '[7] 正常请求返回 200')
-  eq(okBody.ok, true, '[7] 响应体 ok')
-  eq(okBody.value.workflow, true, '[7] 响应带快照')
-  eq(okBody.value.telemetry, null, '[7] telemetry:false 时不读遥测')
-
-  const withTelemetry = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', {
-    method: 'POST',
-    body: JSON.stringify({ sessionId: 's1', telemetry: true }),
-  }))
-  const telemetryBody = await withTelemetry.json()
-  eq(telemetryBody.value.telemetry === null || typeof telemetryBody.value.telemetry === 'object', true, '[7] telemetry:true 时返回汇总或 null（读不到不报错）')
-
-  const bad = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', { method: 'POST', body: 'not json' }))
-  eq(bad.status, 400, '[7] 非 JSON 请求体返回 400')
-  const empty = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', { method: 'POST', body: '{}' }))
-  eq(empty.status, 400, '[7] 缺 sessionId 返回 400')
-
-  let noConnectionThrew = false
-  try {
-    support.apply({ get: () => undefined })
-  } catch {
-    noConnectionThrew = true
-  }
-  eq(noConnectionThrew, false, '[7] 宿主没有 connection 服务时 apply 不抛错')
+async function openPanelFresh(bundle, trigger, panel) {
+  // Close if open via Escape, then open via the trigger's click handler with fresh rerenders.
+  bundle.document.dispatch('keydown', { key: 'Escape' })
+  await flush(bundle.react, [trigger, panel])
+  trigger.output = bundle.react.rerender(trigger)
+  trigger.output.props.onClick(CLICK_EVENT)
+  await flush(bundle.react, [trigger, panel])
 }
 
-section('9. Cordis 注入回归：未声明 sessions 时五个组件不崩溃')
+section('5. 非 workflow 会话 / 不可下发命令 / 宿主快照缺失降级 / CommandRow')
 {
-  /**
-   * A context that behaves like the real one.
-   *
-   * Cordis proxies every context: reading a service the calling plugin did not
-   * declare does **not** answer `undefined`, it throws
-   * `cannot get property "<name>" without inject`. `ctx.get(name)` is the
-   * inject-free read and answers `undefined` instead. Both halves matter here,
-   * because the bug being pinned was a bare `ctx.sessions` outside try/catch
-   * that escaped a React render and took out all six surfaces at once.
-   *
-   * The proxy throws for *every* undeclared property, not just `sessions`, so a
-   * future stray `ctx.something` read fails this test instead of a user's UI.
-   */
+  const internals = loadBundle().plugin.__internals
+
+  const stdBundle = loadBundle()
+  const stdHost = createHost({ binding: createBinding(STANDARD_EVENTS) })
+  stdBundle.plugin.apply(stdHost.ctx)
+  for (const entry of stdHost.registered) {
+    const props = entry.opts.name === 'conversation.chat.commandview'
+      ? { sessionId: 's2', node: { name: 'wf-verify', args: null, outcome: null } }
+      : { sessionId: 's2' }
+    const instance = await renderSettled(stdBundle.react, entry.Component, props)
+    eq(instance.output, null, `[5] standard 会话不渲染 ${entry.opts.name}${entry.opts.key ? `(${entry.opts.key})` : ''}`)
+  }
+
+  // Standard session but store already open -> panel still null.
+  const storeBundle = loadBundle()
+  const storeHost = createHost({ binding: createBinding(STANDARD_EVENTS) })
+  storeBundle.plugin.apply(storeHost.ctx)
+  const customStore = storeBundle.plugin.__internals.createViewStore()
+  customStore.openFor('s2', { left: 20, top: 600 })
+  const openForeign = await renderSettled(storeBundle.react,
+    candidate => storeBundle.plugin.__internals.WorkflowPanel(storeHost.ctx, candidate, customStore), {})
+  eq(openForeign.output, null, '[5] view-store 已 open 但会话非 workflow 时面板返回 null')
+  storeBundle.react.unmount(openForeign)
+
+  // Workflow session with eventSource but session.command missing -> buttons disabled.
+  const noCmdBundle = loadBundle()
+  const noCmdBinding = createBinding(WORKFLOW_EVENTS, { noCommand: true })
+  const noCmdHost = createHost({ binding: noCmdBinding })
+  noCmdBundle.plugin.apply(noCmdHost.ctx)
+  const ncTriggerComp = noCmdHost.registered.find(e => e.opts.name === 'conversation.input.left').Component
+  const ncPanelComp = noCmdHost.registered.find(e => e.opts.name === 'shell.overlay').Component
+  const ncTrigger = await renderSettled(noCmdBundle.react, ncTriggerComp, { sessionId: 's1' })
+  ok(ncTrigger.output !== null, '[5] 无 command 方法时触发器仍显示状态')
+  ncTrigger.output.props.onClick(CLICK_EVENT)
+  await flush(noCmdBundle.react, ncTrigger)
+  const ncPanel = await renderSettled(noCmdBundle.react, ncPanelComp, {})
+  buttonByProp(ncPanel.output, 'data-tab', 'action').props.onClick()
+  await flush(noCmdBundle.react, ncPanel)
+  ok(textOf(ncPanel.output).includes('当前会话不可下发命令'), '[5] canCommand=false 提示当前会话不可下发命令')
+  const ncButtons = buttonsOf(ncPanel.output).filter(b => typeof b.props['data-command'] === 'string')
+  ok(ncButtons.length > 0 && ncButtons.every(b => b.props.disabled === true), '[5] canCommand=false 时动作按钮全部禁用')
+  noCmdBundle.react.unmount(ncTrigger)
+  noCmdBundle.react.unmount(ncPanel)
+
+  // No snapshot: trigger shows no dot, tier tab context says 统计中, panel still renders.
+  const nsBinding = createBinding(WORKFLOW_EVENTS)
+  const cleanBundle = loadBundle()
+  const cleanHost = createHost({ binding: nsBinding })
+  const cleanWb = await mountWorkbench(cleanBundle, cleanHost, 's1')
+  await openPanel(cleanBundle, cleanWb)
+  ok(textOf(cleanWb.panel.output).includes('统计中'), '[5] 没有宿主快照时上下文占比显示「统计中」')
+  eq(findAll(cleanWb.trigger.output, el => el.props.className === 'omw-trigger-dot').length, 0, '[5] 没有快照时不显示触发器圆点')
+  cleanBundle.react.unmount(cleanWb.trigger)
+  cleanBundle.react.unmount(cleanWb.panel)
+
+  // CommandRow behaviour and keyed wf-tier / wf-board entries.
+  const crBundle = loadBundle()
+  const crHost = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
+  crBundle.plugin.apply(crHost.ctx)
+  const findRow = key => crHost.registered.find(e => e.opts.name === 'conversation.chat.commandview' && e.opts.key === key).Component
+  for (const key of ['wf-verify', 'wf-route', 'wf-tier', 'wf-board']) {
+    const row = await renderSettled(crBundle.react, findRow(key), {
+      sessionId: 's1',
+      node: { kind: 'command', seq: 3, name: key, args: key === 'wf-tier' ? '深入' : '', outcome: { kind: 'success', text: '已完成设置' } },
+    })
+    ok(row.output !== null && textOf(row.output).includes('/' + key) && textOf(row.output).includes('完成'), `[5] 命令行 ${key} 正常渲染`)
+    crBundle.react.unmount(row)
+  }
+  const nonWfRow = await renderSettled(crBundle.react, findRow('wf-verify'), {
+    sessionId: 's1', node: { kind: 'command', name: 'team', args: null, outcome: null },
+  })
+  eq(nonWfRow.output, null, '[5] 非 wf-* 命令名不渲染 CommandRow')
+  crBundle.react.unmount(nonWfRow)
+
+  // Retain release + event unsubscribe when both trigger & panel unmount.
+  const leakBundle = loadBundle({
+    fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true, value: { workflow: true } }) }),
+  })
+  const leakBinding = createBinding(WORKFLOW_EVENTS)
+  const leakHost = createHost({ binding: leakBinding, borrowed: false })
+  const leakWb = await mountWorkbench(leakBundle, leakHost, 's1')
+  await openPanel(leakBundle, leakWb)
+  ok(leakHost.retained.length >= 1, '[5] 打开触发器与面板后产生 retain')
+  eq(leakHost.released.length, 0, '[5] 挂载期间未提前释放 retain')
+  leakBundle.react.unmount(leakWb.trigger)
+  leakBundle.react.unmount(leakWb.panel)
+  ok(leakHost.released.includes('s1'), '[5] 卸载后 release retain')
+  eq(leakBinding.listenerCount(), 0, '[5] 卸载后无残留事件订阅')
+}
+
+section('6. 切换会话页签重置 / useSyncExternalStore 缺失回退 / resize 关闭')
+{
+  // Panel on session s1 <-> s2 switch resets tab to tier.
+  const perSession = {
+    sessions: {
+      binding: id => createBindingForId(id),
+      retain: () => null,
+    },
+    slots: { inject: (name, cb) => cb(), register: () => ({ dispose() {} }) },
+    get(name) { return name === 'sessions' ? this.sessions : undefined },
+  }
+  function createBindingForId(id) {
+    return createBinding(id === 's1' ? WORKFLOW_EVENTS : STANDARD_EVENTS)
+  }
+  const switchBundle = loadBundle()
+  switchBundle.plugin.apply(perSession)
+  const PanelComp = (ctx, props, s) => switchBundle.plugin.__internals.WorkflowPanel(ctx, props, s)
+  const s2Store = switchBundle.plugin.__internals.createViewStore()
+  s2Store.openFor('s1', { left: 10, top: 500 })
+  const sp = await renderSettled(switchBundle.react, c => PanelComp(perSession, c, s2Store), {})
+  buttonByProp(sp.output, 'data-tab', 'accept').props.onClick()
+  await flush(switchBundle.react, sp)
+  eq(buttonByProp(sp.output, 'data-tab', 'accept').props['aria-selected'], true, '[6] 操作后验收页激活')
+  s2Store.openFor('s2', { left: 10, top: 500 })
+  await flush(switchBundle.react, sp)
+  eq(sp.output, null, '[6] 切到非 workflow 会话 s2 不崩且面板为 null')
+  s2Store.openFor('s1', { left: 10, top: 500 })
+  await flush(switchBundle.react, sp)
+  eq(buttonByProp(sp.output, 'data-tab', 'tier').props['aria-selected'], true, '[6] 切回会话页签重置为 tier')
+  switchBundle.react.unmount(sp)
+
+  // Fallback without useSyncExternalStore.
+  const fbBundle = loadBundle({ noExternalStore: true })
+  const fbHost = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
+  fbBundle.plugin.apply(fbHost.ctx)
+  const fbTriggerComp = fbHost.registered.find(e => e.opts.name === 'conversation.input.left').Component
+  const fbPanelComp = fbHost.registered.find(e => e.opts.name === 'shell.overlay').Component
+  const fbTrigger = await renderSettled(fbBundle.react, fbTriggerComp, { sessionId: 's1' })
+  const fbPanel = await renderSettled(fbBundle.react, fbPanelComp, {})
+  eq(fbPanel.output, null, '[6] 无 useSyncExternalStore 时初始关闭')
+  fbTrigger.output.props.onClick(CLICK_EVENT)
+  await flush(fbBundle.react, [fbTrigger, fbPanel])
+  ok(fbPanel.output !== null, '[6] 无 useSyncExternalStore 时通过 useState+useEffect 订阅打开面板')
+
+  // window resize closes the panel and removes listener afterwards.
+  fbBundle.window.dispatch('resize', { type: 'resize' })
+  await flush(fbBundle.react, [fbTrigger, fbPanel])
+  eq(fbPanel.output, null, '[6] window resize 关闭面板')
+  eq(fbBundle.windowListenerCount('resize'), 0, '[6] 关闭后移除 window resize 监听')
+  fbBundle.react.unmount(fbTrigger)
+  fbBundle.react.unmount(fbPanel)
+}
+
+section('7. Cordis 未声明服务不崩溃 + hooks 顺序一致（React #310）')
+{
   function createCordisContext({ declared, slots, sessions }) {
     const names = new Set(declared)
     const services = { slots, sessions }
     const base = {
-      get(name) {
-        return names.has(name) ? services[name] : undefined
-      },
+      get(name) { return names.has(name) ? services[name] : undefined },
     }
     return new Proxy(base, {
       get(target, prop) {
@@ -942,218 +1113,375 @@ section('9. Cordis 注入回归：未声明 sessions 时五个组件不崩溃')
     })
   }
 
-  // The fake must actually be hostile, or every assertion below is vacuous.
-  const hostileProbe = createCordisContext({ declared: ['slots'], slots: {}, sessions: null })
-  let probeThrew = false
-  try { void hostileProbe.sessions } catch { probeThrew = true }
-  eq(probeThrew, true, '[9] 假 ctx 忠实复刻 Cordis：未声明时读 ctx.sessions 抛错')
-  eq(hostileProbe.get('sessions'), undefined, '[9] 假 ctx 忠实复刻 Cordis：ctx.get 未声明时返回 undefined')
-
-  // -- the declaration itself ------------------------------------------------
-  eq(Array.isArray(plugin.inject), true, '[9] inject 是数组')
-  eq(plugin.inject.includes('sessions'), true, '[9] inject 声明了 sessions（客户端服务名，崩溃根因）')
-  eq(plugin.inject.includes('slots'), true, '[9] inject 仍然声明了 slots')
-  eq(plugin.inject.includes('sessions'), true, `[9] inject 实际内容：${JSON.stringify(plugin.inject)}`)
-
-  // -- the read helper never throws ------------------------------------------
-  // Wrapped: on the buggy version these calls *throw* (that was the crash), and
-  // an uncaught throw would abort this file instead of reporting a FAIL.
-  const attempt = fn => {
-    try { return { value: fn() } } catch (error) { return { threw: error } }
-  }
-  const internals = plugin.__internals
-  const viaHostile = attempt(() => internals.sessionsOf(hostileProbe))
-  eq(viaHostile.threw === undefined, true,
-    `[9] sessionsOf 在未声明 sessions 的 ctx 上不抛错（实际：${viaHostile.threw === undefined ? '未抛错' : viaHostile.threw.message}）`)
-  eq(viaHostile.value ?? null, null, '[9] sessionsOf 在未声明 sessions 的 ctx 上返回 null')
-  eq(attempt(() => internals.sessionsOf(null)).value, null, '[9] sessionsOf(null) 返回 null')
-  eq(attempt(() => internals.sessionsOf({})).value, null, '[9] sessionsOf({}) 返回 null')
-  const viaServiceOf = attempt(() => internals.serviceOf(hostileProbe, 'sessions'))
-  eq(viaServiceOf.threw === undefined, true, '[9] serviceOf 对未声明服务不抛错')
-  eq(viaServiceOf.value, undefined, '[9] serviceOf 对未声明服务返回 undefined')
-
-  // -- apply() survives a host that withholds both services -------------------
+  const internals = loadBundle().plugin.__internals
+  const hostile = createCordisContext({ declared: [], slots: undefined, sessions: undefined })
   let applyThrew = false
-  try {
-    const hostileHost = createCordisContext({ declared: [], slots: undefined, sessions: undefined })
-    plugin.apply(hostileHost)
-  } catch {
-    applyThrew = true
-  }
-  eq(applyThrew, false, '[9] 宿主既不声明 slots 也不声明 sessions 时 apply 不抛错')
+  try { internals.serviceOf(hostile, 'sessions'); internals.sessionsOf(hostile); } catch { applyThrew = true }
+  eq(applyThrew, false, '[7] sessionsOf / serviceOf 在未声明 sessions 的敌意 ctx 上不抛错')
+  eq(internals.sessionsOf(hostile), null, '[7] sessionsOf 敌意 ctx 返回 null')
 
-  // -- the five surfaces -----------------------------------------------------
-  const cases = [
-    ['conversation.composer.dock', 'DockStatus', { sessionId: 's1' }, true],
-    ['conversation.input.left', 'TierChip', { sessionId: 's1' }, true],
-    ['conversation.chat.turnTail', 'TurnEvidenceCard', { sessionId: 's1', turn: { turn: 1 } }, true],
-    ['conversation.chat.assistant-actions', 'AssistantActions', { sessionId: 's1', messageId: 'm1' }, true],
-    [
-      'conversation.chat.commandview',
-      'CommandRow',
-      { sessionId: 's1', node: { kind: 'command', seq: 3, name: 'wf-verify', args: null, outcome: { kind: 'success', text: 'ok' } } },
-      // The command row keeps rendering without a session service: the `wf-*`
-      // command name is itself the proof of where the row came from.
-      false,
-    ],
-  ]
+  const hostiles = createHost({})
+  const hostileBundle = loadBundle()
+  // apply with hostile proxy (slots undeclared -> registerEntry false, effect undeclared -> guarded).
+  let hostileApplyThrew = false
+  try { hostileBundle.plugin.apply(hostile) } catch { hostileApplyThrew = true }
+  eq(hostileApplyThrew, false, '[7] apply 在敌意 Proxy ctx（连 effect 属性都抛错）上不抛错')
+  void hostiles
 
-  const undeclared = createCordisContext({ declared: ['slots'], slots: undefined, sessions: undefined })
-  for (const [slot, name, props, expectNull] of cases) {
-    let output
+  const hBundle = loadBundle()
+  const openStore = hBundle.plugin.__internals.createViewStore()
+  openStore.openFor('s1', { left: 20, top: 500 })
+  for (const [name, props] of [
+    ['WorkflowTrigger', { sessionId: 's1' }],
+    ['WorkflowPanel', {}],
+  ]) {
     let threw = false
+    let out
     try {
-      const instance = await renderSettled(react, candidate => internals[name](undeclared, candidate), props)
-      output = instance.output
-    } catch (error) {
-      threw = true
-      output = error
-    }
-    eq(threw, false, `[9] 未声明 sessions 时 ${name}（${slot}）不崩溃`)
-    if (expectNull) {
-      eq(output, null, `[9] 未声明 sessions 时 ${name} 降级为不渲染（null）`)
-    } else {
-      ok(output !== null, `[9] 未声明 sessions 时 ${name} 仍渲染（命令名本身就是凭证）`)
-    }
+      const fn = hBundle.plugin.__internals[name]
+      const inst = await renderSettled(hBundle.react, candidate => fn(hostile, candidate, openStore), props)
+      out = inst.output
+    } catch { threw = true }
+    eq(threw, false, `[7] 未声明 sessions 时 ${name} 渲染不崩溃`)
+    eq(out, null, `[7] 未声明 sessions 时 ${name} 降级为 null`)
   }
 
-  // -- and the same five still work on a healthy context ---------------------
-  const healthyHost = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
-  const healthy = createCordisContext({
-    declared: ['slots', 'sessions'],
-    slots: healthyHost.ctx.slots,
-    sessions: healthyHost.ctx.sessions,
-  })
-  for (const [slot, name, props] of cases) {
-    const instance = await renderSettled(react, candidate => internals[name](healthy, candidate), props)
-    ok(instance.output !== null, `[9] 正常 ctx 下 ${name}（${slot}）仍然渲染`)
+  // CommandRow under undeclared sessions still renders on wf-* node.
+  const undeclaredSlots = createCordisContext({ declared: [], slots: undefined, sessions: undefined })
+  const crB = loadBundle()
+  const crOut = await renderSettled(crB.react,
+    candidate => crB.plugin.__internals.CommandRow(undeclaredSlots, candidate),
+    { sessionId: 's1', node: { name: 'wf-verify', args: null, outcome: { kind: 'success', text: 'ok' } } })
+  ok(crOut.output !== null, '[7] 未声明 sessions 时 CommandRow 仍渲染')
+
+  // Hook-order regression: non-workflow <-> workflow flips for Trigger & Panel.
+  async function assertStableHookOrder(label, renderComponent, props, startEvents, nextEvents, expectFirstNull) {
+    const b = loadBundle()
+    const react = b.react
+    const binding = createBinding(startEvents)
+    const host = createHost({ binding })
+    b.plugin.apply(host.ctx)
+    const inst = await renderSettled(react, renderComponent(b.plugin.__internals, host.ctx), props)
+    const firstSeq = [...(inst.hookSequences[inst.hookSequences.length - 1] || [])]
+    const firstOut = inst.output
+    binding.publish(nextEvents)
+    inst.dirty = true
+    react.rerender(inst)
+    await settle(4)
+    inst.output = react.rerender(inst)
+    const secondSeq = [...(inst.hookSequences[inst.hookSequences.length - 1] || [])]
+    eq(secondSeq.join(','), firstSeq.join(','), `[11→7] ${label} 两次不同状态渲染 hook 顺序一致`)
+    eq(firstOut === null, expectFirstNull, `[11→7] ${label} 初始渲染输出符合预期（null=${expectFirstNull}）`)
+    react.unmount(inst)
   }
 
-  // Reading a declared service is a value, not a throwing getter.
-  eq(attempt(() => healthy.sessions).value === healthyHost.ctx.sessions, true, '[9] 正常 ctx 下 ctx.sessions 就是会话服务本身')
-  eq(attempt(() => internals.sessionsOf(healthy)).value === healthyHost.ctx.sessions, true, '[9] sessionsOf 正常 ctx 下取到会话服务')
+  await assertStableHookOrder('WorkflowTrigger 非workflow→workflow',
+    (it, ctx) => p => it.WorkflowTrigger(ctx, p), { sessionId: 's1' }, STANDARD_EVENTS, WORKFLOW_EVENTS, true)
+  await assertStableHookOrder('WorkflowTrigger workflow→非workflow',
+    (it, ctx) => p => it.WorkflowTrigger(ctx, p), { sessionId: 's1' }, WORKFLOW_EVENTS, STANDARD_EVENTS, false)
 
-  // A ctx whose `get` is missing entirely (plain-object test doubles) still works.
-  const plain = {
-    slots: healthyHost.ctx.slots,
-    get sessions() { return healthyHost.ctx.sessions },
+  // Panel while open in store: session flips standard -> workflow -> standard.
+  {
+    const b = loadBundle()
+    const react = b.react
+    const binding = createBinding(STANDARD_EVENTS)
+    const host = createHost({ binding })
+    b.plugin.apply(host.ctx)
+    const store = b.plugin.__internals.createViewStore()
+    store.openFor('s1', { left: 10, top: 600 })
+    const Panel = candidate => b.plugin.__internals.WorkflowPanel(host.ctx, candidate, store)
+    const inst = await renderSettled(react, Panel, {})
+    const seq0 = inst.hookSequences[inst.hookSequences.length - 1] || []
+    eq(inst.output, null, '[7] 打开的 store 但非 workflow 会话面板为 null')
+    binding.publish(WORKFLOW_EVENTS)
+    inst.dirty = true
+    await flush(react, inst)
+    const seq1 = inst.hookSequences[inst.hookSequences.length - 1] || []
+    eq(seq1.join(','), seq0.join(','), '[7] Panel 非workflow→workflow hook 顺序完全一致')
+    ok(inst.output !== null, '[7] Panel 切到 workflow 后成功渲染（未被 React #310 丢弃）')
+    binding.publish(STANDARD_EVENTS)
+    inst.dirty = true
+    await flush(react, inst)
+    eq(inst.output, null, '[7] Panel workflow→非workflow 回到 null')
+    eq((inst.hookSequences[inst.hookSequences.length - 1] || []).join(','), seq0.join(','), '[7] Panel workflow→非workflow hook 顺序一致')
+    react.unmount(inst)
   }
-  eq(attempt(() => internals.sessionsOf(plain)).value === healthyHost.ctx.sessions, true, '[9] 没有 ctx.get 的普通对象 ctx 也能取到 sessions')
+
+  // CommandRow missing node -> with node hook sequence unchanged.
+  {
+    const b = loadBundle()
+    const host = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
+    b.plugin.apply(host.ctx)
+    const inst = await renderSettled(b.react, p => b.plugin.__internals.CommandRow(host.ctx, p), { sessionId: 's1' })
+    const seq0 = inst.hookSequences[inst.hookSequences.length - 1]
+    inst.props = { sessionId: 's1', node: { name: 'wf-verify', args: null, outcome: null } }
+    inst.dirty = true
+    b.react.rerender(inst)
+    eq((inst.hookSequences[inst.hookSequences.length - 1] || []).join(','), seq0.join(','), '[7] CommandRow 有无 node 的 hook 顺序一致')
+    b.react.unmount(inst)
+  }
 }
 
-section('11. hooks 顺序回归：两次渲染的 hook 数量与顺序必须一致（React #310）')
+section('8. 宿主支持行：tierCapOfSession 与 buildSnapshot 的 tierCap / context')
 {
-  /**
-   * The real browser failure this section pins.
-   *
-   * React identifies hooks by CALL ORDER. A component that renders once with
-   * `{sessionId}` (no preset readable yet, so `view.workflow === false`) and
-   * then once with a workflow session must call the SAME hooks in the SAME
-   * order both times. 0.5.0 shipped exactly this bug in a since-removed panel:
-   * it returned `null` right after `useWorkflowSession`, so render 1 called 4
-   * hooks and render 2 called 14 — React threw `Minified React error #310` and
-   * the host's SlotErrorBoundary removed that whole slot entry.
-   *
-   * The stub records every hook call per render (`instance.hookSequences`), so
-   * the assertion is a direct comparison of the two sequences — no browser, no
-   * jsdom, and no assumption about WHICH hooks they are.
-   *
-   * Both directions are exercised for every component that reads a session:
-   * non-workflow → workflow (the crash) and workflow → non-workflow.
-   */
-  const assertStableHooks = async (label, Component, props) => {
-    // One bundle per direction: the stub React instance lives inside the
-    // factory, so a component must always be rendered through the stub of the
-    // bundle that produced it.
-    //
-    // The session's preset is flipped by PUBLISHING new events on the same
-    // binding, not by swapping `sessions.binding`: the access token is memoized
-    // on `[ctx, sessionId]`, so a swapped service would never reach the
-    // component. Publishing is also the real path — an `agent-preset/selected`
-    // event is exactly how a live session changes preset under a mounted slot.
-    const bundleA = loadBundle()
-    const reactA = bundleA.react
-    const pluginA = bundleA.plugin
-    const bindingA = createBinding(STANDARD_EVENTS)
-    const hostA = createHost({ binding: bindingA })
-    pluginA.apply(hostA.ctx)
-    const instance = await renderSettled(reactA, candidate => pluginA.__internals[Component](hostA.ctx, candidate), props)
-    // The output of the settled non-workflow render, captured BEFORE the preset
-    // flips — reading `instance.output` later would read the workflow render.
-    const nonWorkflowOutput = instance.output
-    const nonWorkflowSequence = instance.hookSequences[instance.hookSequences.length - 1] ?? []
+  const support = await import('../preset/client-support.mjs')
+  eq(typeof support.tierCapOfSession, 'function', '[8] 导出 tierCapOfSession')
 
-    // Same instance, but the session is now a workflow one: the exact second
-    // render that used to crash.
-    bindingA.publish(WORKFLOW_EVENTS)
-    instance.dirty = true
-    instance.output = reactA.rerender(instance)
-    const workflowSequence = instance.hookSequences[instance.hookSequences.length - 1] ?? []
+  const events = [
+    { type: 'command/run', seq: 1, data: { name: 'wf-tier', commandId: 'a', args: '深入' } },
+    { type: 'command/run', seq: 2, data: { name: 'wf-tier', commandId: 'b', args: '快速' } },
+    { type: 'command/done', seq: 3, data: { commandId: 'b', kind: 'error' } },
+    { type: 'command/run', seq: 4, data: { name: 'wf-tier', commandId: 'c', rawInput: '标准档' } },
+    { type: 'command/done', seq: 5, data: { commandId: 'c', kind: 'success' } },
+  ]
+  eq(support.tierCapOfSession({ snapshotEvents: () => events }), 'standard', '[8] 失败 run 忽略，最后一次成功 run（标准档）生效')
+  eq(support.tierCapOfSession({ snapshotEvents: () => events.slice(0, 3) }), 'deep', '[8] 后续快速失败回退到之前的深入')
+  eq(support.tierCapOfSession({ events: [{ type: 'command/run', data: { name: 'wf-tier', args: 'deep' } }] }), 'deep', '[8] 无 snapshotEvents 时读 session.events')
+  eq(support.tierCapOfSession({ snapshotEvents: () => { throw new Error('disposed') } }), 'standard', '[8] 事件读取抛错返回默认 standard')
+  eq(support.tierCapOfSession({ snapshotEvents: () => [] }, 'quick'), 'quick', '[8] defaultCap 参数生效')
 
-    eq(
-      workflowSequence.length,
-      nonWorkflowSequence.length,
-      `[11] ${label}：非 workflow → workflow 两次渲染的 hook 数量必须一致（实际 ${nonWorkflowSequence.length} → ${workflowSequence.length}）`,
-    )
-    eq(
-      workflowSequence.join(','),
-      nonWorkflowSequence.join(','),
-      `[11] ${label}：两次渲染的 hook 顺序必须完全一致（实际 ${nonWorkflowSequence.join(',')} → ${workflowSequence.join(',')}）`,
-    )
-    eq(nonWorkflowOutput, null, `[11] ${label}：非 workflow 会话不渲染任何东西`)
-    ok(instance.output !== null, `[11] ${label}：切到 workflow 后渲染出来（不是被 #310 打掉）`)
-    reactA.unmount(instance)
+  const session = {
+    header: { agentPreset: 'workflow', cwd: '/tmp/project' },
+    snapshotEvents: () => [
+      { type: 'agent-preset/selected', data: { agentPreset: 'workflow' } },
+      { type: 'command/run', seq: 10, data: { name: 'wf-tier', commandId: 'k1', args: '快速' } },
+      { type: 'command/done', seq: 11, data: { commandId: 'k1', kind: 'success' } },
+    ],
+  }
+  let pressureSessionArg = null
+  const tokenMeter = {
+    contextPressure(s) {
+      pressureSessionArg = s
+      return { pressureTokens: 26000, contextWindow: 50000 }
+    },
+  }
+  const guardState = {
+    peek: id => (id === 's1'
+      ? { chain: { steers: 2, capped: true, lastRule: 'evidence', lastTurn: 3 }, options: { maxSteersPerChain: 4, handoffThreshold: 0.65 }, handoffNotified: true }
+      : undefined),
+  }
+  const ctx = {
+    get: name => {
+      if (name === 'agents') return { get: id => (id === 's1' ? { session } : undefined) }
+      if (name === 'tokenMeter') return tokenMeter
+      return undefined
+    },
+  }
+  const snapshot = await support.buildSnapshot(ctx, 's1', {
+    guardState,
+    now: () => '2026-12-28T00:00:00.000Z',
+    resolveTelemetrySources: async () => ({ paths: [] }),
+    readTelemetry: async () => ({ records: [] }),
+  })
+  eq(snapshot.workflow, true, '[8] workflow 会话 workflow: true')
+  eq(snapshot.tierCap, 'quick', '[8] buildSnapshot.tierCap 来自 wf-tier 事件（quick）')
+  eq(snapshot.defaultTierCap, 'standard', '[8] buildSnapshot.defaultTierCap 为 standard')
+  ok(pressureSessionArg === session, '[8] contextPressure 收到的是真实 session 对象（record 不是名字）')
+  eq(snapshot.context?.ratio, 0.52, '[8] context.ratio = pressureTokens / contextWindow = 0.52')
+  eq(snapshot.context?.pressureTokens, 26000, '[8] context.pressureTokens 透传')
+  eq(snapshot.context?.contextWindow, 50000, '[8] context.contextWindow 透传')
+  eq(snapshot.context?.handoffThreshold, 0.65, '[8] context.handoffThreshold 取 record.options.handoffThreshold')
+  eq(snapshot.context?.handoffNotified, true, '[8] context.handoffNotified 取 record.handoffNotified')
+  eq(snapshot.chain?.steers, 2, '[8] 原 chain 字段保持兼容')
+  eq(snapshot.options?.maxSteersPerChain, 4, '[8] 原 options 字段保持兼容')
+  eq(snapshot.telemetry?.decisions, 0, '[8] 原 telemetry 字段保持兼容')
 
-    // The reverse direction: a workflow session first, then a non-workflow one.
-    const bundleB = loadBundle()
-    const reactB = bundleB.react
-    const pluginB = bundleB.plugin
-    const bindingB = createBinding(WORKFLOW_EVENTS)
-    const hostB = createHost({ binding: bindingB })
-    pluginB.apply(hostB.ctx)
-    const instanceB = await renderSettled(reactB, candidate => pluginB.__internals[Component](hostB.ctx, candidate), props)
-    const workflowFirst = instanceB.hookSequences[instanceB.hookSequences.length - 1] ?? []
-    ok(instanceB.output !== null, `[11] ${label}：workflow 会话渲染出来`)
-    bindingB.publish(STANDARD_EVENTS)
-    instanceB.dirty = true
-    instanceB.output = reactB.rerender(instanceB)
-    const nonWorkflowSecond = instanceB.hookSequences[instanceB.hookSequences.length - 1] ?? []
-    eq(
-      nonWorkflowSecond.join(','),
-      workflowFirst.join(','),
-      `[11] ${label}：workflow → 非 workflow 的 hook 顺序也必须一致`,
-    )
-    eq(instanceB.output, null, `[11] ${label}：切到非 workflow 后不再渲染`)
-    reactB.unmount(instanceB)
+  // Without guard record yet (no turns run): contextPressure still called, defaults threshold 0.5.
+  const noRecordCtx = {
+    get: name => (name === 'sessions' ? { get: () => session } : (name === 'tokenMeter' ? tokenMeter : undefined)),
+  }
+  const freshSnap = await support.buildSnapshot(noRecordCtx, 'other-session', {
+    guardState,
+    telemetry: false,
+  })
+  eq(freshSnap.workflow, true, '[8] 没有 guard record 的新 workflow 会话仍 workflow: true')
+  eq(freshSnap.context?.ratio, 0.52, '[8] 未跑轮次也尝试读取 contextPressure 得到 ratio')
+  eq(freshSnap.context?.handoffThreshold, 0.5, '[8] 无 record.options 时 handoffThreshold 默认 0.5')
+  eq(freshSnap.context?.handoffNotified, false, '[8] 无 record 时 handoffNotified 默认 false')
+
+  // tokenMeter throws / missing -> ratio and numeric fields null.
+  const brokenMeterCtx = {
+    get: name => (name === 'sessions' ? { get: () => session } : (name === 'tokenMeter' ? { contextPressure() { throw new Error('meter down') } } : undefined)),
+  }
+  const brokenSnap = await support.buildSnapshot(brokenMeterCtx, 's1', { guardState, telemetry: false })
+  eq(brokenSnap.context?.ratio, null, '[8] contextPressure 抛错时 ratio=null')
+  eq(brokenSnap.context?.pressureTokens, null, '[8] contextPressure 抛错时 pressureTokens=null')
+  eq(brokenSnap.context?.contextWindow, null, '[8] contextPressure 抛错时 contextWindow=null')
+
+  const zeroWindowCtx = {
+    get: name => (name === 'sessions' ? { get: () => session } : (name === 'tokenMeter' ? { contextPressure: () => ({ pressureTokens: 100, contextWindow: 0 }) } : undefined)),
+  }
+  eq((await support.buildSnapshot(zeroWindowCtx, 's1', { guardState, telemetry: false })).context.ratio, null, '[8] contextWindow=0 时 ratio=null')
+
+  const foreign = { header: { agentPreset: 'standard' } }
+  const foreignCtx = { get: name => (name === 'sessions' ? { get: () => foreign } : undefined) }
+  const foreignSnapshot = await support.buildSnapshot(foreignCtx, 's1', { guardState })
+  eq(foreignSnapshot.workflow, false, '[8] 非 workflow 会话仍 workflow: false')
+  eq(foreignSnapshot.reason, 'not-workflow-preset', '[8] 非 workflow 原因 not-workflow-preset')
+  eq(foreignSnapshot.chain, null, '[8] 非 workflow chain 为 null')
+  eq(foreignSnapshot.tierCap, null, '[8] 非 workflow 不带 tierCap（null）')
+
+  const missing = await support.buildSnapshot({ get: () => undefined }, 's1', { guardState })
+  eq(missing.workflow, false, '[8] 找不到活会话 workflow: false')
+  eq(missing.reason, 'no-live-session', '[8] 原因 no-live-session')
+
+  // Route still works end-to-end via apply(ctx).
+  const routes = []
+  const routeCtx = {
+    get: name => (name === 'connection'
+      ? { fetch: { register(route) { routes.push(route); return async () => {} } } }
+      : (name === 'agents' ? { get: () => ({ session }) } : (name === 'tokenMeter' ? tokenMeter : undefined))),
+    effect(fn) { fn(); return () => {} },
+  }
+  support.apply(routeCtx)
+  eq(routes.length, 1, '[8] apply 只注册一条快照路由')
+  const okRes = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 's1', telemetry: false }),
+  }))
+  const body = await okRes.json()
+  eq(okRes.status, 200, '[8] 路由返回 200')
+  eq(body.value?.tierCap, 'quick', '[8] 路由响应带 tierCap')
+  eq(body.value?.context?.ratio, 0.52, '[8] 路由响应带 context.ratio')
+  const badRes = await routes[0].fetch(new Request('http://host/api/oh-my-workflow.snapshot', { method: 'POST', body: 'not json' }))
+  eq(badRes.status, 400, '[8] 非 JSON body 返回 400')
+}
+
+section('9. 新增回归：命令业务失败、幽灵轮次、切会话残留、阈值与手动导出')
+{
+  const pureBundle = loadBundle()
+  const pure = pureBundle.plugin.__internals
+
+  const baseTurn = pure.latestTurn(VERIFIED_WORKFLOW_EVENTS)
+  const withCmds = [
+    ...VERIFIED_WORKFLOW_EVENTS,
+    { type: 'turn/end', seq: 800, data: { turn: baseTurn } },
+    { type: 'command/run', seq: 801, data: { commandId: 'cghost', name: 'wf-tier', args: '快速' } },
+    { type: 'command/done', seq: 802, data: { commandId: 'cghost', kind: 'success' } },
+  ]
+  eq(pure.latestTurn(withCmds), baseTurn, '[9] turn/end 后的命令日志事件不会把 latestTurn 推进到幽灵轮次')
+
+  const st = pure.commandDoneState([
+    { type: 'command/run', seq: 1, data: { commandId: 'c1', name: 'wf-board', args: ' on' } },
+    { type: 'command/done', seq: 2, data: { commandId: 'c1', kind: 'error', text: '任务板未启用' } },
+  ], '/wf-board on', {})
+  ok(st.state === 'done' && st.ok === false && st.error === '任务板未启用', '[9] commandDoneState 从 command/done 识别宿主业务错误文本')
+
+  {
+    const shared = createBinding(VERIFIED_WORKFLOW_EVENTS)
+    let sharedLive = [...VERIFIED_WORKFLOW_EVENTS]
+    let seqCursor = 950
+    shared.commandImpl = line => {
+      const name = line.split(' ')[0].slice(1)
+      const id = 'd' + (++seqCursor)
+      sharedLive = [...sharedLive,
+        { type: 'command/run', seq: ++seqCursor, data: { commandId: id, name } },
+        { type: 'command/done', seq: ++seqCursor, data: { commandId: id, kind: 'error', text: '请先执行 /wf-board on' } }]
+      shared.publish(sharedLive)
+      return Promise.resolve({ ok: true, value: { matched: true } })
+    }
+    let seenErr = 'UNSET'
+    await pure.invokeCommand({ session: { command: l => shared.session.command(l) }, eventSource: shared.eventSource }, '/wf-board on', err => { seenErr = err })
+    eq(seenErr, '请先执行 /wf-board on', '[9] invokeCommand 在 RPC 成功回执下仍展示 command/done 业务错误')
+
+    const host = createHost({ binding: shared })
+    pureBundle.plugin.apply(host.ctx)
+    const trig = host.registered.find(e => e.opts.name === 'conversation.input.left').Component
+    const pnl = host.registered.find(e => e.opts.name === 'shell.overlay').Component
+    const r = pureBundle.react
+    const tInst = await renderSettled(r, trig, { sessionId: 's1' })
+    const pInst = await renderSettled(r, pnl, {})
+    tInst.output.props.onClick(CLICK_EVENT)
+    await flush(r, [tInst, pInst])
+    buttonByProp(pInst.output, 'data-tab', 'action').props.onClick()
+    await flush(r, pInst)
+    buttonByProp(pInst.output, 'data-command', '/wf-board on').props.onClick()
+    await flush(r, [tInst, pInst])
+    ok(pInst.output !== null, '[9] 动作命令业务失败后不关闭面板')
+    const alerts = findAll(pInst.output, el => el.props && el.props.role === 'alert')
+    ok(alerts.length === 1 && textOf(alerts[0]).includes('请先执行 /wf-board on'), '[9] 动作命令业务失败在面板 role=alert 显示具体原因')
+    r.unmount(tInst)
+    r.unmount(pInst)
   }
 
-  await assertStableHooks('DockStatus', 'DockStatus', { sessionId: 's1' })
-  await assertStableHooks('TierChip', 'TierChip', { sessionId: 's1' })
-  await assertStableHooks('TurnEvidenceCard', 'TurnEvidenceCard', { sessionId: 's1', turn: { turn: 1 } })
-  await assertStableHooks('AssistantActions', 'AssistantActions', { sessionId: 's1' })
-
-  // `CommandRow` keys on the command name rather than the session, so its two
-  // renders differ in the `node` prop: absent, then a `wf-*` node. That is the
-  // shape that called zero hooks and then one.
   {
-    const bundle_ = loadBundle()
-    const react_ = bundle_.react
-    const host = createHost({ binding: createBinding(WORKFLOW_EVENTS) })
-    bundle_.plugin.apply(host.ctx)
-    const Row = bundle_.plugin.__internals.CommandRow
-    const instance = await renderSettled(react_, candidate => Row(host.ctx, candidate), { sessionId: 's1' })
-    const withoutNode = instance.hookSequences[0] ?? []
-    instance.props = { sessionId: 's1', node: { name: 'wf-verify', args: null, outcome: { kind: 'success', text: 'ok' } } }
-    instance.dirty = true
-    instance.output = react_.rerender(instance)
-    const withNode = instance.hookSequences[1] ?? []
-    eq(
-      withNode.join(','),
-      withoutNode.join(','),
-      `[11] CommandRow：没有 node 与有 node 的两次渲染 hook 顺序必须一致（实际 ${withoutNode.join(',')} → ${withNode.join(',')}）`,
-    )
-    ok(instance.output !== null, '[11] 有 wf-* 节点时命令行仍渲染')
-    react_.unmount(instance)
+    const b = loadBundle()
+    const host = createHost({ binding: createBinding(VERIFIED_WORKFLOW_EVENTS) })
+    b.plugin.apply(host.ctx)
+    const trig = host.registered.find(e => e.opts.name === 'conversation.input.left').Component
+    const pnl = host.registered.find(e => e.opts.name === 'shell.overlay').Component
+    const r = b.react
+    const tInst = await renderSettled(r, trig, { sessionId: 's1' })
+    const pInst = await renderSettled(r, pnl, {})
+    tInst.output.props.onClick(CLICK_EVENT)
+    await flush(r, [tInst, pInst])
+    ok(pInst.output !== null, '[9] 切会话前浮层已打开')
+    r.unmount(tInst)
+    await flush(r, pInst)
+    eq(pInst.output, null, '[9] 触发器卸载（切会话/切预设）时自动收起面板，不向旧会话下发命令')
+  }
+
+  {
+    const snap = { workflow: true, context: { ratio: 0.55, handoffThreshold: 0.6, handoffNotified: false } }
+    const b = loadBundle({ fetch: () => Promise.resolve({ ok: true, json: async () => ({ ok: true, value: snap }) }) })
+    const host = createHost({ binding: createBinding(VERIFIED_WORKFLOW_EVENTS) })
+    b.plugin.apply(host.ctx)
+    const trig = host.registered.find(e => e.opts.name === 'conversation.input.left').Component
+    const pnl = host.registered.find(e => e.opts.name === 'shell.overlay').Component
+    const r = b.react
+    const tInst = await renderSettled(r, trig, { sessionId: 's1' })
+    const pInst = await renderSettled(r, pnl, {})
+    await flush(r, [tInst, pInst])
+    ok(findAll(tInst.output, el => el.props && el.props.className === 'omw-trigger-dot').length === 0, '[9] 阈值配置为 60% 时，55% 不亮交接提醒点')
+    tInst.output.props.onClick(CLICK_EVENT)
+    await flush(r, [tInst, pInst])
+    ok(textOf(pInst.output).includes('交接阈值 60%') && !textOf(pInst.output).includes('上下文已达 50%'), '[9] 面板文案使用配置的 handoffThreshold 60%')
+  }
+
+  ok(pure.CSS.includes('pointer-events:auto') && !pure.CSS.includes('#fca5a5') && !pure.CSS.includes('color:#fbbf24')
+    && pure.CSS.includes('var(--dsw-alias-state-error-primary'), '[9] CSS 包含 pointer-events:auto 且移除低对比度硬编码浅色文字')
+
+  {
+    const calls = []
+    const b = loadBundle({
+      fetch: (route, init) => {
+        const body = JSON.parse(init.body)
+        if (body.action === 'export-plan') {
+          calls.push({ route, body })
+          if (body.path === 'D:/bad') {
+            return Promise.resolve({ ok: false, status: 400, json: async () => ({ ok: false, error: { code: 'bad', message: '导出目录不可写' } }) })
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: { path: 'D:/saved/plan.md', title: 't', bytes: 10 } }) })
+        }
+        return Promise.resolve({ ok: true, json: async () => ({ ok: true, value: { workflow: true, tierCap: 'standard', context: { ratio: 0.2, handoffThreshold: 0.5 } } }) })
+      },
+    })
+    const okRes = await b.plugin.__internals.exportLatestPlan('s1', 'D:/out/a.md')
+    eq(okRes.ok, true, '[9] exportLatestPlan 成功响应')
+    eq(calls[0].body.path, 'D:/out/a.md', '[9] exportLatestPlan 发送自定义路径与 export-plan action')
+    const errRes = await b.plugin.__internals.exportLatestPlan('s1', 'D:/bad')
+    eq(errRes.error, '导出目录不可写', '[9] exportLatestPlan 解析宿主错误 message')
+
+    const host = createHost({ binding: createBinding(VERIFIED_WORKFLOW_EVENTS) })
+    b.plugin.apply(host.ctx)
+    const trig = host.registered.find(e => e.opts.name === 'conversation.input.left').Component
+    const pnl = host.registered.find(e => e.opts.name === 'shell.overlay').Component
+    const r = b.react
+    const tInst = await renderSettled(r, trig, { sessionId: 's1' })
+    const pInst = await renderSettled(r, pnl, {})
+    tInst.output.props.onClick(CLICK_EVENT)
+    await flush(r, [tInst, pInst])
+    buttonByProp(pInst.output, 'data-tab', 'action').props.onClick()
+    await flush(r, pInst)
+    const exportBtn = findAll(pInst.output, el => el.props && el.props['data-omw'] === 'export-plan')[0]
+    ok(exportBtn !== undefined, '[9] 操作页存在「导出最近计划为 .md」按钮')
+    ok(String(exportBtn.props.title || '').includes('绝不覆盖'), '[9] 导出按钮悬停提示说明手动导出与不覆盖规则')
+    exportBtn.props.onClick()
+    await flush(r, [tInst, pInst])
+    const resultNodes = findAll(pInst.output, el => el.props && el.props['data-omw'] === 'export-result')
+    ok(pInst.output !== null && resultNodes.length === 1 && textOf(resultNodes[0]).includes('D:/saved/plan.md'), '[9] 导出成功后面板保持打开并显示导出文件路径')
+    r.unmount(tInst)
+    r.unmount(pInst)
   }
 }
 

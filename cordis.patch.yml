@@ -15,7 +15,7 @@
       config:
         id: workflow
         name: Workflow
-        description: 开箱即用的 AI 软件交付工作流：自动判断任务大小，按「快速 / 标准 / 深入」三档推进；25 个技能覆盖需求追问、写规格、拆工单、实现、评审、验证与交接；内置轮次守卫——改完必须跑真实验证，同一个修法失败两次就停下来重新核对前提，避免 AI 反复瞎改。灵感来自 Karpathy 的 AI 编程四原则与 Matt Pocock 的工程技能包。
+        description: 适配 DSH 0.4 的 AI 软件交付工作流：在统一面板中设置本对话「快速 / 标准 / 深入」档位上限，模型在上限内按复杂度自选；25 个技能覆盖追问、规格、工单、实现、评审、验证与交接；改完必须真验证；关闭自动压缩，上下文达到一半窗口时提示交接。
         order: 7
         plugins:
           - id: workflow-composition
@@ -42,4 +42,3 @@
     # the handler instead (a non-workflow session gets `workflow: false`).
     - id: workflow-client-support
       name: "./preset/client-support.mjs"
-

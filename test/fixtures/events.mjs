@@ -1,7 +1,7 @@
 /**
  * Event fixtures: the exact shapes the guard consumes from a session log.
- * They mirror `tool/call` and `tool/result` events, including the bounded
- * `event.data.meta.opsOutcome` / `meta.opsShell` facts.
+ * They mirror official `tool/call` and `tool/result` events (tool output plus
+ * optional structured process `meta` such as `exitCode`).
  */
 let seq = 0
 
@@ -34,27 +34,6 @@ export function result(turn, callId, options = {}) {
       ...(meta === undefined ? {} : { meta }),
     },
   }
-}
-
-/** A mutation result carrying OPS business facts. */
-export function opsOutcome(turn, callId, name, args, facts) {
-  return [
-    call(turn, callId, name, args),
-    result(turn, callId, { meta: { opsOutcome: facts } }),
-  ]
-}
-
-/** A shell result carrying OPS process facts. */
-export function opsShell(turn, callId, args, facts) {
-  return [
-    call(turn, callId, 'ops_bash', args),
-    result(turn, callId, { meta: facts === undefined ? {} : { opsShell: facts } }),
-  ]
-}
-
-/** A foreground OPS shell with a numeric exit code. */
-export function opsBash(turn, callId, command, exitCode = 0) {
-  return opsShell(turn, callId, { command, description: 'test' }, { exitCode })
 }
 
 /** An official `pwsh` result with structured process facts. */

@@ -271,19 +271,21 @@ if (clientPath !== null && existsSync(clientPath)) {
     fail('客户端产物没有 require("react")', '它用 React.createElement 渲染，必须从宿主运行时取 React')
   }
 
-  // The five seats and every command key must actually be declared.
+  // Unified panel seats and every command key must be declared; the old
+  // scattered button registrations must stay gone.
   const requiredStrings = [
-    'conversation.composer.dock',
     'conversation.input.left',
-    'conversation.chat.turnTail',
-    'conversation.chat.assistant-actions',
+    'shell.overlay',
     'conversation.chat.commandview',
+    'oh-my-workflow.panel-trigger',
+    'oh-my-workflow.panel',
     'wf-spec',
     'wf-tickets',
     'wf-implement',
     'wf-implement-spec',
     'wf-architecture',
     'wf-route',
+    'wf-tier',
     'wf-init',
     'wf-verify',
     'wf-review',
@@ -294,11 +296,21 @@ if (clientPath !== null && existsSync(clientPath)) {
   for (const value of requiredStrings) {
     if (!code.includes(value)) fail(`客户端产物里找不到 ${value}`)
   }
-
-  // The chip's honesty note is a requirement, not a comment: dropping it would
-  // let the UI imply it can force a tier.
-  if (!/不能强制/.test(code)) {
-    fail('客户端产物里没有「不能强制」这句诚实声明', '档位芯片只能下发指令，文案与文档都必须写清')
+  const forbiddenIds = [
+    'oh-my-workflow.dock',
+    'oh-my-workflow.tier',
+    'oh-my-workflow.turn-evidence',
+    'oh-my-workflow.actions',
+    'TIER_HONESTY',
+    '不能强制',
+    'ops_bash',
+    'opsOutcome',
+  ]
+  for (const value of forbiddenIds) {
+    if (code.includes(value)) fail(`客户端产物仍包含已移除的注册或 OPS 内容：${value}`)
+  }
+  if (!/\.omw-panel\{[^}]*pointer-events:auto/.test(code)) {
+    fail('shell.overlay 是 click-through 容器，.omw-panel CSS 必须显式声明 pointer-events:auto', '否则面板渲染出来也点不到按钮')
   }
 
   // ---- 3b. React hook order: no early return before a later hook ------------

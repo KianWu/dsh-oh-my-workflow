@@ -2,26 +2,17 @@
  * Failure sequences and stop-loss.
  *
  * A "same-kind" failure is the same tool with the same command/target and the
- * same OPS error code. Two different failing ideas in a row are not a repeat,
+ * same error signature. Two different failing ideas in a row are not a repeat,
  * so they must not trigger the st-unstick nudge; two attempts of the same idea
  * are. Counts are per session, and each mounted guard instance watches exactly
  * one agent's sessions, so parent and child never share a counter.
  */
-import { opsOutcomeOf, opsShellOf } from './events.mjs'
-import { opsFailure } from './mutations.mjs'
-
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-
-const FAILURE_STATUSES = new Set(['rejected', 'conflict', 'error', 'unknown'])
 
 /** True when one tool outcome represents a failed action. */
 export function isFailureOutcome(outcome) {
   if (!isRecord(outcome)) return false
   if (outcome.isError === true) return true
-  const ops = opsOutcomeOf(outcome)
-  if (ops !== null && FAILURE_STATUSES.has(ops.status)) return true
-  const shell = opsShellOf(outcome)
-  if (shell !== null && typeof shell.exitCode === 'number' && shell.exitCode !== 0) return true
   const direct = outcome?.meta?.exitCode
   if (typeof direct === 'number' && direct !== 0) return true
   return false
@@ -41,8 +32,7 @@ export function failureSignature(outcome) {
           ? args.path
           : ''
   const normalized = target.replace(/\s+/g, ' ').trim().toLowerCase()
-  const ops = opsOutcomeOf(outcome)
-  const code = isRecord(ops?.error) && typeof ops.error.code === 'string' ? ops.error.code : ''
+  const code = ''
   return `${outcome.name ?? 'unknown'}|${normalized}|${code}`
 }
 
@@ -78,5 +68,3 @@ export function failureSummary(outcomes, threshold = 2) {
     reached: Number.isInteger(threshold) && threshold > 0 && streak >= threshold,
   }
 }
-
-export { opsFailure }

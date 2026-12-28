@@ -45,7 +45,7 @@ const TRACKER_LINE = '如果项目已配置 issue tracker，按项目约定使�
  * line to keep the durable prefix small.
  */
 const SHORT_DESCRIPTIONS = {
-  'wf-route': 'Workflow 三档路由与长任务分支。Use when starting a task or when size/risk is unclear.',
+  'wf-route': 'Workflow 三档上限路由与长任务分支。Use when starting a task or when size/risk is unclear.',
   'wf-project-init': '初始化或补充 .agent/AGENTS.md 与 .agent/workflow 记录布局。Use when a code project lacks an entry document.',
   'wf-engineering': '通用开发基线：复用、根因、最小 diff、显式边界与验证证据。Use when implementing or closing a task.',
   grilling: '就一个计划/决定/想法连续追问直到共识。Use when the user asks to grill or stress-test thinking.',
@@ -59,7 +59,7 @@ const SHORT_DESCRIPTIONS = {
   implement: '按规格或工单实现并验证。Use when a spec or tickets are ready to build.',
   'implement-spec': '实现 /to-spec 与 /to-tickets 的产物。Use when implementing published specs and tickets.',
   'code-review': '从 Standards 与 Spec 两轴并行评审 diff。Use when reviewing a branch, PR, or work-in-progress.',
-  handoff: '把当前对话压缩成交接文档。Use when another agent or session will continue the work.',
+  handoff: '写一份交接文档供新会话接手。Use when another agent or session will continue the work.',
   'st-plan-loop': '写带验收检查的编号计划，冷评审后执行。Use when a task needs a short plan loop.',
   'st-verify-loop': '改—跑真检查—读报错—修根因—再跑。Use when changes need verification until green.',
   'st-unstick': '重复失败时找出共同前提并换路径。Use when the same fix fails twice.',

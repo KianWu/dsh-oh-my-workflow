@@ -59,24 +59,13 @@ check('任务集形状：AUTO 有断言，MANUAL 只有观察点', () => {
   }
 })
 
-check('任务提示词里没有机器专属的绝对路径（PDF 路径走环境变量）', () => {
+check('任务提示词里没有机器专属的绝对路径', () => {
   for (const task of TASKS) {
     assert.equal(
       /[A-Za-z]:[\\/]/.test(task.prompt),
       false,
       `${task.id} 的提示词里有绝对路径：${task.prompt}`,
     )
-  }
-  const pdf = TASKS.find(task => task.id === 'T7.3')
-  assert.ok(pdf !== undefined && pdf.prompt.includes('{{OMW_ACCEPTANCE_PDF}}'), 'T7.3 应使用占位符')
-  assert.ok(renderPrompt(pdf).includes('OMW_ACCEPTANCE_PDF'), '未设置环境变量时应提示先要一个路径')
-  const previous = process.env.OMW_ACCEPTANCE_PDF
-  try {
-    process.env.OMW_ACCEPTANCE_PDF = 'D:/tmp/sample.pdf'
-    assert.ok(renderPrompt(pdf).includes('D:/tmp/sample.pdf'), '设置环境变量后应替换为该路径')
-  } finally {
-    if (previous === undefined) delete process.env.OMW_ACCEPTANCE_PDF
-    else process.env.OMW_ACCEPTANCE_PDF = previous
   }
 })
 

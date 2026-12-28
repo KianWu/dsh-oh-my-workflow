@@ -180,23 +180,23 @@ check('every /wf-* command registers with metadata the host accepts', () => {
   assert.equal(ctx.warnings.length, 0, 'no registration may be rejected')
   const agent = { scopeChain: ['agent-1', 'workflow'] }
   assert.deepEqual(registry.list(agent), [...commands.COMMAND_NAMES].sort())
-  assert.equal(registry.list(agent).length, 12)
+  assert.equal(registry.list(agent).length, 13)
 
   const definitions = registry.definitions(agent)
-  assert.equal(definitions.length, 12)
+  assert.equal(definitions.length, 13)
   for (const definition of definitions) {
     assert.ok(COMMAND_NAME.test(definition.name), `${definition.name} 不符合宿主命令名语法`)
     assert.ok(definition.description.trim() !== '')
     assert.equal(typeof definition.handler, 'function')
   }
   const withInput = definitions.filter(definition => definition.input !== undefined)
-  assert.equal(withInput.length, 10, 'only the skill commands take input')
+  assert.equal(withInput.length, 11, 'skill commands and wf-tier take input')
   for (const definition of definitions.filter(entry => entry.name === 'wf-status' || entry.name === 'wf-stop')) {
     assert.equal(definition.recordInput, false)
   }
 })
 
-check('the command set stays the agreed twelve', () => {
+check('the command set stays the agreed thirteen', () => {
   assert.deepEqual([...commands.COMMAND_NAMES], [
     'wf-spec',
     'wf-tickets',
@@ -208,6 +208,7 @@ check('the command set stays the agreed twelve', () => {
     'wf-verify',
     'wf-review',
     'wf-handoff',
+    'wf-tier',
     'wf-status',
     'wf-stop',
   ])
@@ -233,7 +234,7 @@ check('commands are invisible outside the preset scope that registered them', ()
   const registry = fakeRegistry('workflow')
   commands.apply(fakeContext({ registry }))
 
-  assert.equal(registry.list({ scopeChain: ['agent-1', 'workflow'] }).length, 12)
+  assert.equal(registry.list({ scopeChain: ['agent-1', 'workflow'] }).length, 13)
   assert.deepEqual(registry.list({ scopeChain: ['agent-2', 'standard'] }), [])
   assert.deepEqual(registry.list({ scopeChain: [] }), [])
 })
@@ -258,7 +259,7 @@ check('disposing the row unregisters every command', () => {
   const registry = fakeRegistry('workflow')
   const ctx = fakeContext({ registry })
   commands.apply(ctx)
-  assert.equal(registry.list({ scopeChain: ['agent-1', 'workflow'] }).length, 12)
+  assert.equal(registry.list({ scopeChain: ['agent-1', 'workflow'] }).length, 13)
   ctx.effects[0].dispose()
   assert.deepEqual(registry.list({ scopeChain: ['agent-1', 'workflow'] }), [])
 })
@@ -540,6 +541,21 @@ check('the shared state store starts every session from the guard defaults', () 
   assert.equal(state.turnSpent.size, 0)
   // An unknown id must not throw.
   assert.equal(guardState.session(undefined).chain.steers, 0)
+})
+
+await checkAsync('/wf-tier returns usage errors and sets caps without steering the model', async () => {
+  const steers = []
+  const agent = fakeAgent({ steers })
+  const handler = handlerOf('wf-tier')
+  for (const [input, label] of [['快速', '快速'], ['standard', '标准'], ['深入', '深入']]) {
+    const result = await handler(invocationOf(agent, input))
+    assert.equal(result.kind, 'success')
+    assert.ok(result.text.includes(label))
+  }
+  const invalid = await handler(invocationOf(agent, '极高'))
+  assert.equal(invalid.kind, 'error')
+  assert.match(invalid.text, /快速\|标准\|深入/)
+  assert.equal(steers.length, 0)
 })
 
 console.log(`\n${passed} checks passed`)

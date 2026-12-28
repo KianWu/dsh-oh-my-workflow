@@ -51,12 +51,16 @@
  *
  * @module dsh-oh-my-workflow/client-support
  */
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
+
 import { guardState } from './guard/state.mjs'
 import {
   readTelemetry,
   resolveTelemetrySources,
   summarizeTelemetry,
 } from './commands.mjs'
+import { resolveDshHome } from './lifecycle.mjs'
 
 /** Cordis plugin name. */
 export const name = 'workflow-client-support'
@@ -152,6 +156,86 @@ export function presetOfSession(session) {
   return null
 }
 
+function normalizeTierCap(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text === 'quick' || text === '快速' || text === '快速档') return 'quick'
+  if (text === 'standard' || text === '标准' || text === '标准档') return 'standard'
+  if (text === 'deep' || text === '深入' || text === '深入档') return 'deep'
+  return null
+}
+
+/**
+ * The tier CAP the user chose via `/wf-tier` (default `'standard'`).
+ *
+ * Only successful (or still in-flight) `wf-tier` runs count: a run paired with
+ * a `command/done` whose `kind !== 'success'` is ignored. Unlike the model's own
+ * per-task judgement this is a durable user choice, so it is read from the
+ * session event log rather than in-memory state.
+ *
+ * @param session - a host session or agent session.
+ * @param defaultCap - cap when no valid setting exists.
+ * @returns `'quick' | 'standard' | 'deep'`.
+ */
+export function tierCapOfSession(session, defaultCap = 'standard') {
+  const fallback = normalizeTierCap(defaultCap) ?? 'standard'
+  let events
+  try {
+    events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : session?.events
+  } catch {
+    return fallback
+  }
+  if (!Array.isArray(events)) return fallback
+  const rawEvents = events.map(entry => (entry?.type === 'event' && isRecord(entry.event) ? entry.event : entry))
+  const failedIds = new Set()
+  for (const event of rawEvents) {
+    if (event?.type !== 'command/done') continue
+    const id = event.data?.commandId
+    if (id !== undefined && event.data?.kind !== 'success') failedIds.add(id)
+  }
+  let found = null
+  for (const event of rawEvents) {
+    if (event?.type !== 'command/run' || event.data?.name !== 'wf-tier') continue
+    const cap = normalizeTierCap(event.data.args ?? event.data.rawInput)
+    if (cap === null) continue
+    const id = event.data.commandId
+    if (id !== undefined && failedIds.has(id)) continue
+    found = cap
+  }
+  return found ?? fallback
+}
+
+/** Context-window usage and handoff flags from `tokenMeter` plus guard state. */
+function contextOfSnapshot(ctx, session, record) {
+  const handoffThreshold = record?.options?.handoffThreshold ?? 0.5
+  const handoffNotified = record?.handoffNotified === true
+  let pressure = {}
+  try {
+    const meter = typeof ctx?.get === 'function' ? ctx.get('tokenMeter') : undefined
+    if (meter !== undefined && meter !== null && typeof meter.contextPressure === 'function') {
+      pressure = meter.contextPressure(session) || {}
+    }
+  } catch {
+    pressure = {}
+  }
+  const pressureTokens = typeof pressure.pressureTokens === 'number' && Number.isFinite(pressure.pressureTokens)
+    ? pressure.pressureTokens
+    : null
+  const contextWindow = typeof pressure.contextWindow === 'number' && Number.isFinite(pressure.contextWindow)
+    ? pressure.contextWindow
+    : null
+  const ratio = pressureTokens !== null && contextWindow !== null && contextWindow > 0
+    ? pressureTokens / contextWindow
+    : null
+  return {
+    ratio,
+    pressureTokens: ratio === null ? null : pressureTokens,
+    contextWindow: ratio === null ? null : contextWindow,
+    handoffThreshold,
+    handoffNotified,
+  }
+}
+
 /** The project directory a session works in, for telemetry lookup. */
 function cwdOfSession(session) {
   return firstString(
@@ -207,6 +291,9 @@ export async function buildSnapshot(ctx, sessionId, deps = {}) {
     chain: null,
     options: null,
     telemetry: null,
+    tierCap: null,
+    defaultTierCap: 'standard',
+    context: null,
     generatedAt: now(),
   }
 
@@ -242,7 +329,102 @@ export async function buildSnapshot(ctx, sessionId, deps = {}) {
     chain,
     options,
     telemetry,
+    tierCap: tierCapOfSession(session),
+    defaultTierCap: 'standard',
+    context: contextOfSnapshot(ctx, session, record),
   }
+}
+
+/** Latest `exit_plan_mode` plan Markdown from durable session events, or null. */
+export function latestSubmittedPlan(session) {
+  let events = []
+  try {
+    events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : session?.events
+  } catch {
+    return null
+  }
+  if (!Array.isArray(events)) return null
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    const isCall = event?.type === 'tool/call'
+    const isPtc = event?.type === 'tool/ptc-dispatch' || event?.type === 'tool/ptc-dispatch-start'
+    if ((!isCall && !isPtc) || event.data?.name !== 'exit_plan_mode') continue
+    let args = event.data.arguments
+    if (isCall && typeof args === 'string') {
+      try {
+        args = JSON.parse(args)
+      } catch {
+        continue
+      }
+    }
+    if (!isRecord(args) || typeof args.plan !== 'string' || args.plan.trim() === '') continue
+    const markdown = args.plan
+    const title = (/^#\s+([^\r\n]+)/.exec(markdown.trim()) ?? [null, 'plan'])[1].trim()
+    return { markdown, title: title || 'plan', seq: event.seq }
+  }
+  return null
+}
+
+function exportSlug(title) {
+  const cleaned = String(title)
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 50)
+  return cleaned || 'plan'
+}
+
+/**
+ * Manual export of the latest submitted plan to a local `.md` file. Never runs
+ * automatically, never writes into the project repo unless the user explicitly
+ * types an absolute project path, and NEVER overwrites an existing file (`wx`).
+ */
+export async function exportLatestPlan(ctx, sessionId, requestedPath, deps = {}) {
+  const session = (deps.resolveSession ?? resolveSession)(ctx, sessionId)
+  if (session === null || presetOfSession(session) !== WORKFLOW_PRESET) {
+    return { ok: false, status: 403, code: 'workflow/not-workflow-preset', message: '该会话不在 Workflow 预设上，不能从这里导出计划' }
+  }
+  const plan = latestSubmittedPlan(session)
+  if (plan === null) {
+    return { ok: false, status: 404, code: 'workflow/no-plan', message: '本会话还没有通过 exit_plan_mode 提交过计划。先在深入档完成一次原生计划评审后再导出。' }
+  }
+
+  const custom = typeof requestedPath === 'string' ? requestedPath.trim() : ''
+  if (custom !== '' && !isAbsolute(custom)) {
+    return { ok: false, status: 400, code: 'workflow/invalid-export-path', message: '导出路径需填写绝对路径（.md 文件路径或目录），或留空使用默认本地目录' }
+  }
+
+  const isFileTarget = custom !== '' && custom.toLowerCase().endsWith('.md')
+  const dir = custom === ''
+    ? join(deps.home ?? resolveDshHome(), 'oh-my-workflow', 'plans')
+    : (isFileTarget ? dirname(custom) : custom)
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-')
+  const baseName = isFileTarget ? '' : `plan-${exportSlug(plan.title)}-${stamp}`
+
+  try {
+    await mkdir(dir, { recursive: true })
+  } catch (error) {
+    return { ok: false, status: 500, code: 'workflow/export-mkdir-failed', message: `无法创建导出目录：${messageOf(error)}` }
+  }
+
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const suffix = attempt === 0 ? '' : `-${attempt + 1}`
+    const candidate = isFileTarget
+      ? (attempt === 0 ? custom : custom.replace(/\.md$/i, `${suffix}.md`))
+      : join(dir, `${baseName}${suffix}.md`)
+    try {
+      await writeFile(candidate, plan.markdown, { encoding: 'utf8', flag: 'wx' })
+      return {
+        ok: true,
+        status: 200,
+        value: { path: candidate, title: plan.title, bytes: Buffer.byteLength(plan.markdown, 'utf8') },
+      }
+    } catch (error) {
+      if (error && error.code === 'EEXIST') continue
+      return { ok: false, status: 500, code: 'workflow/export-write-failed', message: `写入导出文件失败：${messageOf(error)}` }
+    }
+  }
+  return { ok: false, status: 500, code: 'workflow/export-collision', message: '同名导出文件过多，请换一个导出路径后重试' }
 }
 
 /** Answer one snapshot request. Never throws; failures are JSON. */
@@ -256,6 +438,17 @@ async function handleSnapshot(ctx, request, deps = {}) {
   const sessionId = isRecord(body) && typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
   if (sessionId === '') {
     return jsonResponse({ ok: false, error: { code: 'workflow/bad-request', message: 'sessionId is required' } }, 400)
+  }
+  if (body.action === 'export-plan') {
+    try {
+      const outcome = await exportLatestPlan(ctx, sessionId, body.path, deps)
+      if (!outcome.ok) {
+        return jsonResponse({ ok: false, error: { code: outcome.code, message: outcome.message } }, outcome.status)
+      }
+      return jsonResponse({ ok: true, value: outcome.value })
+    } catch (error) {
+      return jsonResponse({ ok: false, error: { code: 'workflow/internal', message: messageOf(error) } }, 500)
+    }
   }
   try {
     const value = await buildSnapshot(ctx, sessionId, {

@@ -9,17 +9,14 @@
  *   - reading a file back is writing evidence, not behavioral evidence;
  *   - an unrelated command is not evidence.
  *
- * `ops_bash` process facts come from `event.data.meta.opsShell`; rendered text
- * is never used to upgrade an OPS call to success. Official `bash`/`pwsh`
- * results are read from structured metadata when present, with the host's
- * documented `[exit code: N]` marker as a bounded fallback.
+ * Official `bash`/`pwsh` results are read from structured metadata when
+ * present, with the host's documented `[exit code: N]` marker as a bounded
+ * fallback.
  */
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { opsOutcomeOf, opsShellOf } from './events.mjs'
-
-export const SHELL_TOOLS = Object.freeze(['bash', 'pwsh', 'ops_bash'])
+export const SHELL_TOOLS = Object.freeze(['bash', 'pwsh'])
 const SHELLS = new Set(SHELL_TOOLS)
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -34,7 +31,7 @@ export function commandOf(outcome) {
   return undefined
 }
 
-/** Structured exit codes the host or OPS may attach to a shell result. */
+/** Structured exit codes the host may attach to a shell result. */
 function exitCodeOf(outcome) {
   const direct = [
     outcome?.meta?.exitCode,
@@ -45,11 +42,6 @@ function exitCodeOf(outcome) {
   ]
   for (const value of direct) {
     const code = integer(value)
-    if (code !== undefined) return code
-  }
-  const shell = opsShellOf(outcome)
-  if (shell !== null) {
-    const code = integer(shell.exitCode)
     if (code !== undefined) return code
   }
   return undefined
@@ -70,26 +62,9 @@ function exitCodeFromText(text) {
 export function processFact(outcome, options = {}) {
   if (!SHELLS.has(outcome?.name)) return null
   const command = commandOf(outcome)
-  const shell = opsShellOf(outcome)
   // Official `bash`/`pwsh` report `[exit code: N]` only for a non-zero exit, so
-  // a non-error result with no marker and no signal is a successful run. OPS
-  // results always carry explicit `opsShell` facts and are never assumed.
+  // a non-error result with no marker and no signal is a successful run.
   const assumeSuccess = options.assumeOfficialShellSuccess !== false
-
-  // OPS: a background/promoted result has no `opsShell` facts and is never a
-  // completed foreground process. A signal also outranks any text rendering.
-  if (outcome.name === 'ops_bash') {
-    if (shell !== null) {
-      if (typeof shell.signal === 'string' && shell.signal !== '') {
-        return { completed: false, exitCode: undefined, signal: shell.signal, command, reason: 'signal' }
-      }
-      const code = integer(shell.exitCode)
-      if (code !== undefined) {
-        return { completed: code === 0, exitCode: code, signal: undefined, command, reason: code === 0 ? 'ok' : 'non-zero-exit' }
-      }
-    }
-    return { completed: false, exitCode: undefined, signal: undefined, command, reason: 'missing-ops-shell-facts' }
-  }
 
   const code = exitCodeOf(outcome) ?? exitCodeFromText(outcome.text)
   const signal = typeof outcome?.meta?.signal === 'string' ? outcome.meta.signal : undefined

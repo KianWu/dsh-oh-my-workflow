@@ -1,6 +1,6 @@
 ---
 name: st-worktree
-description: "并行子代理的 git worktree 隔离：什么时候开、怎么用 create_worktree、怎么收尾。Use when several subagents will edit files in parallel."
+description: "并行子代理的 git worktree 隔离：什么时候开、怎么用 enter_worktree / exit_worktree、怎么收尾。Use when several subagents will edit files in parallel."
 ---
 
 # 并行改文件的 worktree 隔离
@@ -25,7 +25,7 @@ persona 里有一句「会改文件的并行子任务各自在独立 git worktre
 
 ## 2. 探明能力，不要假设
 
-先看工具面里有没有 `create_worktree`。**没有就走降级路径**（第 5 节），不要尝试用 shell 自己拼 `git worktree add`——那会绕过宿主的沙箱策略与工作目录发布。
+先看工具面里有没有 `enter_worktree`（配套的离开工具是 `exit_worktree`）。**没有就走降级路径**（第 5 节），不要尝试用 shell 自己拼 `git worktree add`——那会绕过宿主的沙箱策略与工作目录发布。
 
 能力探明的三种结果：
 
@@ -35,21 +35,21 @@ persona 里有一句「会改文件的并行子任务各自在独立 git worktre
 
 ## 3. 怎么开
 
-`create_worktree` 的语义（宿主契约，不要凭印象改）：
+`enter_worktree` 的语义（宿主契约，不要凭印象改）：
 
-- **建新分支 + worktree，然后把本会话的工作目录切过去。** 它不只是建目录，它改变后续所有文件工具与 shell 的落点。
-- `name`：新分支名，同时是 checkout 目录名。用几个小写单词连字符连接，描述任务，例如 `fix-login-retry`。**省略则生成唯一名**（省事，但后续不好认）。
-- `from`（宿主内部是 `baseRef`）：本地 commit / 分支 / tag，默认 `HEAD`，**不 fetch**。要基于远端最新提交，先自己 fetch，再传那个 ref。
-- **重名直接失败**，不会复用或覆盖。
+- **把本会话的工作目录切到 worktree**：同名 worktree 已存在就原样进入（返回 `created: false`），否则新建分支 + worktree 再切过去。它不只是建目录，它改变后续所有文件工具与 shell 的落点。
+- `name`：worktree 名，同时是新分支名与 checkout 目录名。用几个小写单词连字符连接，描述任务，例如 `fix-login-retry`。**省略则生成唯一名**（省事，但后续不好认）。
+- `from`：本地 commit / 分支 / tag，新建 worktree 时从它开始，默认 `HEAD`，**不 fetch**。要基于远端最新提交，先自己 fetch，再传那个 ref。
+- **给了 `from` 就一定是新建**，重名直接失败，不会复用或覆盖；只给 `name` 且已存在时是进入那个已有 worktree。
 - **未提交的改动留在源 checkout**，不会被带过去。所以：先确认要带过去的改动已提交，否则它们不会出现在新 worktree 里。
 
 一次任务一次开：
 
 ```text
-create_worktree({ name: "ticket-03-retry-budget" })
+enter_worktree({ name: "ticket-03-retry-budget" })
 ```
 
-返回值里有 `path`、`branch`、`baseCommit`、`repositoryRoot`，把 `path` 交给对应的子代理当工作目录，并写进任务描述里。
+返回值里有 `path`、`branch`、`baseCommit`、`repositoryRoot`、`created`，把 `path` 交给对应的子代理当工作目录，并写进任务描述里。
 
 ## 4. 配合任务板
 
@@ -72,8 +72,9 @@ create_worktree({ name: "ticket-03-retry-budget" })
 
 ## 6. 收尾
 
-- worktree 里**没有** list / remove 工具，宿主只提供创建。
-- 离开用 `working_directory` 工具 `cd` 回原来的目录；**checkout 和分支会保留**，不会自动删除。
+- worktree 里**没有** list / remove 工具，宿主只提供进入与离开。
+- 离开用 `exit_worktree`：把本会话的工作目录切回当初进入 worktree 的那个 checkout，并返回离开的那个 worktree。**worktree 目录与分支都会保留**，不会自动删除。
+- 宿主没有 `working_directory` 这类移动会话目录的模型工具了：目录只能由 worktree 工具或宿主界面移动，所以「先 `exit_worktree` 再继续」是唯一正确的离开方式。
 - 子代理的改动要合并回主线：在主线 checkout 里 review 那个分支的 diff，再决定合并方式。**不要自动合并、不要自动提交**——提交与合并需要用户明确要求。
 - 用完的 worktree 目录与分支由用户决定何时清理；不要自己 `git worktree remove` 或删分支。
 

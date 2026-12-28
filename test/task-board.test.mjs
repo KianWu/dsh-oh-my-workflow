@@ -657,12 +657,12 @@ check('the worktree skill exists, names the real tool, and is user-loadable', ()
   assert.match(text, /description: .*Use when/u, '描述末尾要有触发条件')
   // The real tool and its real parameter names, so the model does not invent
   // `base_ref` / `from_branch`.
-  assert.match(text, /create_worktree/)
+  assert.match(text, /enter_worktree/)
+  assert.match(text, /exit_worktree/)
   assert.match(text, /`name`/)
   assert.match(text, /`from`/)
   assert.match(text, /HEAD/)
   assert.match(text, /不 fetch/)
-  assert.match(text, /working_directory/)
   // The decision rules that make it safe to follow.
   assert.match(text, /不需要改文件 → 不开/)
   assert.match(text, /重名/)
@@ -694,7 +694,7 @@ check('the spawn_teammate question has a recorded, checkable answer', () => {
   // still ships. This test pins the guide sentence so the conclusion cannot rot
   // silently.
   const guide = readFileSync(join(ROOT, 'preset', 'skills', 'st-worktree', 'SKILL.md'), 'utf8')
-  assert.match(guide, /create_worktree/, 'worktree 技能必须点出真实工具名')
+  assert.match(guide, /enter_worktree/, 'worktree 技能必须点出真实工具名')
   assert.match(guide, /改成串行/, '没有 worktree 时必须有串行降级路径')
 })
 

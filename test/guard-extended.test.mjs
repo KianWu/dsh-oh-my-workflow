@@ -1,7 +1,7 @@
 /**
  * Guard checks for the mechanisms added after 0.4.3: host-observed changes,
  * the any-failure escalation ladder, the cross-turn steer chain, advisory
- * rules (context pressure, unfinished items), incremental event reading and
+ * rules (context-pressure handoff, unfinished items), incremental event reading and
  * decision telemetry.
  *
  * Fixtures use the real event shapes, including the session event types that
@@ -38,7 +38,8 @@ import {
   recordChainSteer,
   wordingTier,
 } from '../preset/guard/loop.mjs'
-import { pendingItems, pressureRatio, staleProgress } from '../preset/guard/workspace.mjs'
+import { DEFAULT_HANDOFF_THRESHOLD, pendingItems, pressureRatio } from '../preset/guard/workspace.mjs'
+import { guardState } from '../preset/guard/state.mjs'
 import { defaultTelemetryFile } from '../preset/guard/telemetry.mjs'
 import {
   call,
@@ -301,11 +302,8 @@ check('pressureRatio needs both numbers and a positive window', () => {
   assert.equal(pressureRatio(undefined), null)
 })
 
-check('staleProgress ignores unrelated edits and sees its own file', () => {
-  const files = ['/repo/.agent/workflow/PROGRESS-migration.md']
-  assert.equal(staleProgress(files, ['src/a.ts']), true)
-  assert.equal(staleProgress(files, ['/repo/.agent/workflow/PROGRESS-migration.md']), false)
-  assert.equal(staleProgress([], ['src/a.ts']), false)
+check('DEFAULT_HANDOFF_THRESHOLD is 0.5', () => {
+  assert.equal(DEFAULT_HANDOFF_THRESHOLD, 0.5)
 })
 
 check('pendingItems counts only unchecked boxes', () => {
@@ -315,19 +313,22 @@ check('pendingItems counts only unchecked boxes', () => {
 })
 
 check('evaluateAdvisories stays silent without pressure, files or pending items', () => {
-  assert.deepEqual(evaluateAdvisories({ persist: true, pressure: undefined, progressFiles: ['p.md'] }), [])
-  assert.deepEqual(evaluateAdvisories({ persist: true, pressure: { pressureTokens: 900, contextWindow: 1000 }, progressFiles: [] }), [])
-  assert.deepEqual(evaluateAdvisories({ persist: true, pressure: { pressureTokens: 900, contextWindow: 1000 }, progressFiles: ['p.md'], mutatedFiles: ['p.md'] }), [])
+  assert.deepEqual(evaluateAdvisories({ handoffReminder: true, pressure: undefined }), [])
+  assert.deepEqual(evaluateAdvisories({ handoffReminder: true, pressure: { pressureTokens: 490, contextWindow: 1000 } }), [])
+  assert.deepEqual(evaluateAdvisories({ handoffReminder: true, handoffAlreadyNotified: true, pressure: { pressureTokens: 900, contextWindow: 1000 } }), [])
+  assert.deepEqual(evaluateAdvisories({ handoffReminder: false, pressure: { pressureTokens: 900, contextWindow: 1000 } }), [])
   assert.deepEqual(evaluateAdvisories({ pending: { count: 0, files: [] } }), [])
+  assert.deepEqual(
+    evaluateAdvisories({ handoffReminder: true, pressure: { pressureTokens: 500, contextWindow: 1000 } }),
+    [{ rule: 'handoff', ratio: 0.5, threshold: 0.5 }],
+  )
   const advisories = evaluateAdvisories({
-    persist: true,
+    handoffReminder: true,
     pressure: { pressureTokens: 900, contextWindow: 1000 },
-    pressureThreshold: 0.6,
-    progressFiles: ['p.md'],
-    mutatedFiles: ['src/a.ts'],
+    handoffThreshold: 0.6,
     pending: { count: 2, files: ['p.md'] },
   })
-  assert.deepEqual(advisories.map(entry => entry.rule), ['persist', 'pending'])
+  assert.deepEqual(advisories.map(entry => entry.rule), ['handoff', 'pending'])
 })
 
 // ---- pure: incremental ledger ----
@@ -462,40 +463,78 @@ await checkAsync('a guard steer is not a human message', async () => {
   assert.equal(run.steers.length, 1)
 })
 
-await checkAsync('context pressure with a stale progress file asks for an update', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'oh-my-workflow-persist-'))
-  try {
-    mkdirSync(join(dir, '.agent', 'workflow'), { recursive: true })
-    writeFileSync(join(dir, '.agent', 'workflow', 'PROGRESS-migration.md'), '# Goal\n- [x] done\n')
-    const run = makeRun({}, { tokenMeter: { contextPressure: () => ({ pressureTokens: 700, contextWindow: 1000 }) } })
-    await run.stop(events(
-      call(1, 'c1', 'write', { file_path: 'a.ts' }), result(1, 'c1'),
-      ...officialShell(1, 'c2', 'pwsh', 'npm test', 0),
-    ), 1, { cwd: dir })
-    assert.equal(run.steers.length, 1)
-    assert.match(textOf(run.steers[0]), /上下文已用约 70%/)
-    assert.match(textOf(run.steers[0]), /PROGRESS-migration\.md/)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+await checkAsync('handoff latches after one steer, re-arms below 0.45, and resets through guardState.reset', async () => {
+  let pressure = { pressureTokens: 490, contextWindow: 1000 }
+  const run = makeRun({}, { tokenMeter: { contextPressure: () => pressure } })
+  const id = `handoff-hysteresis-${Math.random().toString(36).slice(2)}`
+  const fire = turn => run.stop(events(
+    ...officialShell(turn, `c${turn}-${run.steers.length}`, 'bash', 'git status', 0),
+  ), turn, {}, id)
+
+  await fire(1)
+  assert.equal(run.steers.length, 0, '0.49 must not trigger')
+
+  pressure = { pressureTokens: 500, contextWindow: 1000 }
+  await fire(2)
+  assert.equal(run.steers.length, 1, '0.50 triggers once')
+  assert.equal(guardState.peek(id).handoffNotified, true)
+  assert.equal(guardState.peek(id).handoffNotifiedTurn, 2)
+
+  // Same above-threshold band: neither a new turn nor repeated turn-stopping re-steers.
+  pressure = { pressureTokens: 550, contextWindow: 1000 }
+  await fire(3)
+  await fire(3)
+  assert.equal(run.steers.length, 1, 'latched handoff must not repeat inside the band')
+
+  // 0.45 itself is not below `threshold - 0.05`, so it stays latched.
+  pressure = { pressureTokens: 450, contextWindow: 1000 }
+  await fire(4)
+  assert.equal(run.steers.length, 1)
+  assert.equal(guardState.peek(id).handoffNotified, true)
+
+  // Dropping below 0.45 re-arms the latch; rising back to 0.5 reminds again.
+  pressure = { pressureTokens: 449, contextWindow: 1000 }
+  await fire(5)
+  assert.equal(run.steers.length, 1)
+  assert.equal(guardState.peek(id).handoffNotified, false)
+  assert.equal(guardState.peek(id).handoffNotifiedTurn, null)
+
+  pressure = { pressureTokens: 500, contextWindow: 1000 }
+  await fire(6)
+  assert.equal(run.steers.length, 2, 're-armed handoff triggers again at 0.5')
+
+  guardState.reset(id)
+  assert.equal(guardState.peek(id).handoffNotified, false)
+  assert.equal(guardState.peek(id).handoffNotifiedTurn, null)
 })
 
-await checkAsync('a progress file updated this turn is not stale', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'oh-my-workflow-persist-ok-'))
-  try {
-    mkdirSync(join(dir, '.agent', 'workflow'), { recursive: true })
-    const progress = join(dir, '.agent', 'workflow', 'PROGRESS-migration.md')
-    writeFileSync(progress, '# Goal\n')
-    const run = makeRun({}, { tokenMeter: { contextPressure: () => ({ pressureTokens: 700, contextWindow: 1000 }) } })
-    await run.stop(events(
-      call(1, 'c1', 'write', { file_path: 'a.ts' }), result(1, 'c1'),
-      call(1, 'c2', 'write', { file_path: progress }), result(1, 'c2'),
-      ...officialShell(1, 'c3', 'pwsh', 'npm test', 0),
-    ), 1, { cwd: dir })
+await checkAsync('missing or throwing tokenMeter pressure neither triggers handoff nor warns', async () => {
+  const id = `handoff-nopressure-${Math.random().toString(36).slice(2)}`
+  for (const contextPressure of [() => undefined, () => ({}), () => { throw new Error('meter unavailable') }]) {
+    const run = makeRun({}, { tokenMeter: { contextPressure } })
+    await run.stop(events(...officialShell(1, 'c1', 'bash', 'git status', 0)), 1, {}, id)
     assert.equal(run.steers.length, 0)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
+    assert.equal(run.warnings.length, 0)
   }
+  const noMeter = makeRun({})
+  await noMeter.stop(events(...officialShell(1, 'c1', 'bash', 'git status', 0)), 1, {}, id)
+  assert.equal(noMeter.steers.length, 0)
+})
+
+await checkAsync('handoff latch is not set when the steer is blocked by the chain cap', async () => {
+  const id = `handoff-capped-${Math.random().toString(36).slice(2)}`
+  const run = makeRun({ maxSteersPerChain: 1 }, { tokenMeter: { contextPressure: () => ({ pressureTokens: 500, contextWindow: 1000 }) } })
+  // Turn 1 spends the chain budget on an evidence steer (and 0.5 pressure does
+  // not fire alongside a hard rule).
+  await run.stop(events(call(1, 'c1', 'write', { file_path: 'a.ts' }), result(1, 'c1')), 1, {}, id)
+  assert.equal(run.steers.length, 1)
+  assert.equal(guardState.peek(id).handoffNotified, false)
+
+  // Turn 2 hits the chain cap: no steer goes out, so the latch must stay clear.
+  await run.stop(events(...officialShell(2, 'c2', 'bash', 'git status', 0)), 2, {}, id)
+  assert.equal(run.steers.length, 1)
+  assert.equal(guardState.peek(id).handoffNotified, false)
+  assert.equal(guardState.peek(id).handoffNotifiedTurn, null)
 })
 
 await checkAsync('unfinished items only block when the project opts in', async () => {
@@ -584,6 +623,35 @@ await checkAsync('a chain resolved by a returning human still reports the spent 
   }
 })
 
+await checkAsync('telemetry records decision.rule = handoff for a handoff steer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oh-my-workflow-telemetry-handoff-'))
+  try {
+    const file = join(dir, 'guard.jsonl')
+    const run = makeRun(
+      { telemetry: true, telemetryFile: file },
+      { tokenMeter: { contextPressure: () => ({ pressureTokens: 500, contextWindow: 1000 }) } },
+    )
+    const id = `telemetry-handoff-${Math.random().toString(36).slice(2)}`
+    await run.stop([
+      turnStart(1),
+      ...events(...officialShell(1, 'c1', 'bash', 'git status', 0)),
+      turnEnd(1),
+    ], 1, {}, id)
+    assert.equal(run.steers.length, 1)
+
+    await waitFor(() => {
+      try { return readFileSync(file, 'utf8').trim().split('\n').length >= 1 } catch { return false }
+    }, 'telemetry lines')
+
+    const records = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const decision = records.find(record => record.type === 'decision')
+    assert.equal(decision.rule, 'handoff')
+    assert.equal(decision.decision, 'steer')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 check('every guard option in the preset is a known option', () => {
   // `normalizeOptions` ignores unknown keys, so a typo in the shipped YAML
   // would silently do nothing — the exact failure mode that hides a mechanism
@@ -598,7 +666,7 @@ check('every guard option in the preset is a known option', () => {
   const known = new Set(Object.keys(normalizeOptions({})))
   const unknown = keys.filter(key => !known.has(key))
   assert.deepEqual(unknown, [], `预设里的守卫选项拼错或已改名：${unknown.join(', ')}`)
-  for (const required of ['observed', 'telemetry', 'escalate', 'maxSteersPerChain', 'pressureThreshold']) {
+  for (const required of ['observed', 'telemetry', 'escalate', 'maxSteersPerChain', 'handoffReminder', 'handoffThreshold']) {
     assert.ok(keys.includes(required), `预设必须显式声明 ${required}`)
   }
 })
@@ -617,9 +685,16 @@ check('normalizeOptions validates the new options', () => {
   const options = normalizeOptions({})
   assert.equal(options.anyFailStreak, 3)
   assert.equal(options.maxSteersPerChain, 4)
-  assert.equal(options.pressureThreshold, 0.6)
+  assert.equal(options.handoffReminder, true)
+  assert.equal(options.handoffThreshold, 0.5)
+  assert.equal(options.persist, undefined)
+  assert.equal(options.pressureThreshold, undefined)
   assert.equal(options.telemetry, false)
-  assert.throws(() => normalizeOptions({ pressureThreshold: 1.5 }), /must be a number in \(0, 1\]/)
+  assert.deepEqual(options.mutationTools, ['write', 'edit'])
+  assert.deepEqual(options.checkTools, ['bash', 'pwsh'])
+  assert.throws(() => normalizeOptions({ handoffThreshold: 1.5 }), /must be a number in \(0, 1\]/)
+  assert.throws(() => normalizeOptions({ handoffThreshold: 0 }), /must be a number in \(0, 1\]/)
+  assert.throws(() => normalizeOptions({ handoffReminder: 'yes' }), /must be a boolean/)
   assert.throws(() => normalizeOptions({ anyFailStreak: 0 }), /positive integer/)
   assert.throws(() => normalizeOptions({ telemetryFile: 5 }), /must be a string/)
 })

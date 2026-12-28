@@ -48,6 +48,7 @@ import { dirname, join } from 'node:path'
 import { guardState } from './guard/state.mjs'
 import { loadProjectVerificationConfig } from './guard/evidence.mjs'
 import { resolveTelemetryFile } from './guard/telemetry.mjs'
+import { parseTierCap, TIER_LABELS, ALLOWED_LABELS } from './tier-cap.mjs'
 
 /** Cordis plugin name. */
 export const name = 'workflow-commands'
@@ -82,6 +83,7 @@ export const SKILL_COMMANDS = Object.freeze([
 /** Every command name this row registers, in registration order. */
 export const COMMAND_NAMES = Object.freeze([
   ...SKILL_COMMANDS.map(entry => entry.command),
+  'wf-tier',
   'wf-status',
   'wf-stop',
 ])
@@ -462,6 +464,30 @@ function stopHandler() {
   }
 }
 
+// ---- /wf-tier ---------------------------------------------------------------
+
+/**
+ * Set the durable per-session tier ceiling. Deliberately does NOT steer the
+ * agent: adjusting the ceiling in the panel must not start a model turn by
+ * itself. `command/run` (`args`) + `command/done` persist the choice.
+ */
+function tierCapHandler() {
+  return async invocation => {
+    const raw = typeof invocation?.rawInput === 'string' ? invocation.rawInput : ''
+    const cap = parseTierCap(raw)
+    if (cap === null) {
+      return {
+        kind: 'error',
+        text: '/wf-tier 用法：/wf-tier 快速|标准|深入（或 quick|standard|deep）。档位表示本对话最多用到的档位上限。',
+      }
+    }
+    return {
+      kind: 'success',
+      text: `已设置本对话档位上限：${TIER_LABELS[cap]}（最多可用：${ALLOWED_LABELS[cap]}）。从后续模型步骤与新任务生效，本次不自动唤醒模型。`,
+    }
+  }
+}
+
 // ---- registration -----------------------------------------------------------
 
 /** The definitions this row registers, in order. */
@@ -472,6 +498,12 @@ export function commandDefinitions(ctx) {
     input: { hint: entry.hint },
     handler: skillHandler(ctx, entry),
   }))
+  definitions.push({
+    name: 'wf-tier',
+    description: 'Workflow：设置本对话档位上限（快速 / 标准 / 深入，最多用到该档）',
+    input: { hint: '快速 | 标准 | 深入' },
+    handler: tierCapHandler(),
+  })
   definitions.push({
     name: 'wf-status',
     description: 'Workflow：汇总守卫决策遥测（规则、steer、链耗尽、宿主观测差异）',

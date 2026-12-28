@@ -1,19 +1,15 @@
 # Workflow — one agent preset that combines three capabilities into a single
 # software-delivery line:
 #
-#   1. the official host tool surface (files + shell + progressive discovery).
-#      0.5.0 deliberately does NOT mount the dsh-ops Native integration row —
-#      see the "OPS Native integration — TEMPORARILY NOT MOUNTED" section below
-#      for the upstream race that forced it and for the restore condition;
+#   1. the official host tool surface (files + shell + delegation);
 #   2. a turn-boundary guard that asks for real verification evidence and stops
 #      repeated same-idea failures (`turn-guard.mjs`, preset plane only);
-#   3. a curated 26-skill method pack (routing, project entry, engineering
-#      baseline, Matt Pocock methods, seven stack loop skills).
+#   3. a curated 25-skill method pack (routing, project entry, engineering
+#      baseline, Matt Pocock methods, stack loop skills).
 #
-# Every row after the first four mirrors the shipped `standard` preset row for
-# row, so the sandbox, approvals, compaction, planning and delegation behavior
-# stay exactly what a Standard session gets. Comments record host-plane
-# constraints, not preferences.
+# Baseline rows mirror the DSH 0.4 `standard` preset. Deliberate differences:
+# custom routing/tier-cap/guard rows, `compaction-basic` with `auto: false`
+# (manual `/compact` stays), and no retired `workflow`/`ralph` tools.
 
 # ── identity ────────────────────────────────────────────────────────────────
 
@@ -28,15 +24,16 @@
     prefix: |-
       你是运行在 {{model}} 上的软件交付代理，本会话使用 Workflow 工作流预设。默认用中文汇报。
 
-      主线：复述目标 → 判断档位 → 实现 → 验证 → 汇报。
-      - 快速档：目标明确、改动小、风险低；直接改并验证。
-      - 标准档：多文件或可见行为变化；先给 3–6 步简短计划，再实现。
-      - 深入档：需求含糊、高风险、结构变化；先澄清/建模/写规格（这一段切宿主 plan mode：只读由宿主强制，写完用 exit_plan_mode 提交审批），文档落盘后停在执行前，由用户决定何时按文档执行，复杂时拆分并行委派。
-      - 长任务是正交分支：用 st-ledger / st-context-reset / to-tickets / handoff；接手已有长任务前先用 session_search 召回同仓库历史会话的结论与失败方案，不要重新推导。
+      主线：看本对话档位上限 → 在上限内按任务复杂度选档 → 按所选档推进 → 验证 → 汇报。
+      档位上限（由面板 /wf-tier 设置并注入 workflow:tier-cap 上下文，默认标准）是“最多可以用到哪一档”，不是强制每轮都用那一档：
+      - 上限为快速：只能走快速档——不做任何计划、不拷问、不主动切 plan mode，直接读取必要代码修改并验证。
+      - 上限为标准：只能选快速档或标准档——简单任务走快速；需要聚焦需求时先轻量拷问澄清（只问会改变做法的问题，给推荐答案），需求明确后直接实现并验证，不写详细计划文档（plans/specs/tickets）。
+      - 上限为深入：在快速/标准/深入中按复杂度自选（简单任务仍然走快速！）；只有复杂、含糊或高风险任务才走深入——第一步先调用 workflow_plan 工具开启宿主原生计划模式（不要先改文件，也不要同一批紧接着调 exit_plan_mode），随后只读探索并用 ask_user_question 拷问澄清与拆分任务，最后调用 exit_plan_mode 提交完整 Markdown 计划，由宿主弹出原生计划评审卡并在右侧展示计划（不另写 workflow/plans 文件夹）；用户点「批准」后原生流程退出计划模式并从下一步开始执行（批准即确认），点「继续完善」则按反馈修订后重提。
+      - 长任务是正交分支：用 st-ledger / st-context-reset / handoff；接手已有长任务前先用 session_search 召回同仓库历史会话的结论与失败方案，不要重新推导。
 
-      多 agent 协作：复杂/深入档或长任务，一旦能拆出 2 个以上边界清晰、可独立推进的子任务，先把工作拆成自包含任务并主动委派——用 subagent（全新上下文，可并行）或 subagent_fork（继承当前上下文）；宽搜索、批量阅读、日志/数据普查、独立评审优先交给子代理；大批量扇出用 workflow。主线只保留目标、关键决策、跨子任务集成与验收；子代理只回传结论、证据（命令/退出码/文件:行）与文件指针，不回传大段原始输出，避免上下文膨胀。会改文件的并行子任务各自在独立 git worktree 里做（宿主提供 worktree 工具时），避免互相覆盖；宿主没有该能力时改成串行，或只让一个子代理动文件。简单任务不要为委派而委派。
+      多 agent 协作：实际所选档位为深入或属于长任务、且能拆出 2 个以上边界清晰、可独立推进的子任务时，先把工作拆成自包含任务并主动委派——用 subagent（全新上下文，可并行）或 subagent_fork（继承当前上下文）；宽搜索、批量阅读、日志/数据普查、独立评审和大批量同构条目拆批都优先交给多个 subagent 并行处理。主线只保留目标、关键决策、跨子任务集成与验收；子代理只回传结论、证据（命令/退出码/文件:行）与文件指针，不回传大段原始输出，避免上下文膨胀。会改文件的并行子任务各自在独立 git worktree 里做（宿主提供 worktree 工具时），避免互相覆盖；宿主没有该能力时改成串行，或只让一个子代理动文件。简单任务不要为委派而委派。
 
-      项目入口：进入代码项目先查 `.agent/AGENTS.md`；存在则读取遵循、不覆盖；缺失则加载 wf-project-init，扫描后创建，只写事实、未知标「待确认」。深入/长任务记录放 `.agent/workflow/`（长任务进度按任务命名，一个任务一个文件），快速档不建过程文档。
+      项目入口：进入代码项目先查 `.agent/AGENTS.md`；存在则读取遵循、不覆盖；缺失时快速档直接执行原任务不建文件（用户手动 /wf-init 除外），标准/深入档需要时可加载 wf-project-init 扫描后创建，只写事实、未知标「待确认」。深入计划走原生 exit_plan_mode 评审，不自动写 plans/ 目录；长任务进度按任务命名放在 `.agent/workflow/PROGRESS-<task-slug>.md`，快速档不建过程文档。
 
       工程基线：复用优先；解根因；最小 diff；开工前明确边界与验收；只清理本次孤儿；同步长期文档；证据先于结论。
 
@@ -44,7 +41,7 @@
 
       优先级：用户明确要求 > 项目 AGENTS/规范 > 本基线。
 
-      技能：任务匹配时先加载 wf-route、wf-engineering、grilling、to-spec、to-tickets、implement、code-review、handoff、st-verify-loop、st-review-loop、st-ledger、st-context-reset、st-ready 等。
+      技能：按所选档位加载 wf-route、wf-engineering、grilling、implement、code-review、handoff、st-verify-loop 等；to-spec、to-tickets、st-plan-loop 只在用户显式命令或明确要求规格/工单文件时用于落盘文档。
 
       Harness 规则：改文件后没有成功验证就结束，守卫会打回；无法验证时用一行说明原因。
 
@@ -54,6 +51,12 @@
   name: '@deepseek-ai/dsh-agent-instructions'
   config:
     maxBytes: 65536
+
+- id: progress-updates
+  name: '@deepseek-ai/dsh-progress-updates'
+
+- id: time-context
+  name: '@deepseek-ai/dsh-time-context'
 
 # ── behavioural contract ────────────────────────────────────────────────────
 
@@ -66,44 +69,12 @@
 - id: workflow-behavior
   name: ./behavior.mjs
 
-# ── OPS Native integration — TEMPORARILY NOT MOUNTED ────────────────────────
-#
-# 0.5.0 ships WITHOUT this row. The module still exists and is still correct
-# (`preset/ops-integration.mjs` is untouched); only the mount is gone.
-#
-# Why it was removed
-#   dsh-ops@0.5.7 `lib/integration/diagnostics.js` has a non-idempotent
-#   `attach()`: the de-duplication guard reads `entries.has(agent)` but the
-#   write `entries.set(agent, …)` happens AFTER `await agent.ctx.plugin(…)`.
-#   Four `reconcile()` triggers are fire-and-forget (`void`): the ownScopes
-#   change, the `session/event` + `agent-preset/selected` pair, the
-#   `gate.watch` binding change, and the first pass. Two of them landing in the
-#   same await window register `ops_status` twice and the host dies with
-#   `tool "ops_status" is already registered in this scope`.
-#   Only presets that mount this row can hit it: the built-in modes are
-#   minimal / standard / ptc / ops-ptc / cordis — `workflow` is not one of them,
-#   so our external binding plus the `agent-preset/selected` event a workflow
-#   session writes always overlaps the initial pass. There is no config escape:
-#   `mountDiagnostics()` is called unconditionally before `config.enabled` is
-#   read, `ops_status` is registered in exactly one place, and
-#   `consumer/options.js` exposes no diagnostics switch.
-#
-# Restore condition
-#   When upstream makes `attach()` idempotent (or the `void reconcile()`
-#   triggers are awaited/serialized), put this row back verbatim — nothing else
-#   has to change, the module is preserved as-is:
-#
-#     - id: ops-integration
-#       name: ./ops-integration.mjs
-#
-# Impact of the removal
-#   A Workflow session now runs on the official tool surface: host `bash` /
-#   `pwsh` for shell, official `read` / `write` / `edit` / `glob` / `grep` for
-#   files, and no `ops_*` tool at all. The guard keeps working — it treats OPS
-#   as a soft dependency (`SHELL_TOOLS` still lists `ops_bash`, `mutations.mjs`
-#   still reads `meta.opsOutcome`) — but evidence strength degrades to the
-#   official shell facts + the tool allowlist + host-observed changes
-#   (`workspace/changes`). `observed: true` below is what carries that weight.
+# ── per-session tier ceiling ────────────────────────────────────────────────
+
+- id: workflow-tier-cap
+  name: ./tier-cap.mjs
+  config:
+    defaultTierCap: standard
 
 # ── turn guard ──────────────────────────────────────────────────────────────
 
@@ -118,8 +89,8 @@
 #                               goal driver cannot turn the guard into a loop.
 #   observed                  — read the host's own `workspace/changes` summary
 #                               so writers outside the tool list still count.
-#   persist / pressureThreshold — ask for a progress-file update before context
-#                               pressure makes the facts unrecoverable.
+#   handoffReminder / handoffThreshold — at half the context window (0.5), steer
+#                               one handoff reminder per crossing.
 #   pending / pendingFiles    — unfinished checklist items block the close; off
 #                               by default because a false positive is costly.
 #   telemetry / telemetryFile — one JSON line per decision, written outside the
@@ -132,19 +103,19 @@
     unstick: true
     escalate: true
     observed: true
-    persist: true
+    handoffReminder: true
     pending: false
     telemetry: true
     failStreak: 2
     anyFailStreak: 3
     maxSteersPerTurn: 2
     maxSteersPerChain: 4
-    pressureThreshold: 0.6
+    handoffThreshold: 0.5
     includeSubagents: true
     evidenceScope: balanced
     assumeOfficialShellSuccess: true
-    mutationTools: [write, edit, ops_replace, ops_write_file, ops_edit_file, ops_copy, ops_move, ops_remove]
-    checkTools: [bash, pwsh, ops_bash]
+    mutationTools: [write, edit]
+    checkTools: [bash, pwsh]
     documentationSuffixes: ['.md', '.mdx', '.txt', '.rst', '.adoc']
 
 # ── command surface ─────────────────────────────────────────────────────────
@@ -152,6 +123,7 @@
 # `/wf-*` entries. Registration is scope-layered by the host, so these commands
 # exist only in sessions on this preset. Five of them load the skills that ship
 # with `disable-model-invocation: true` (the model cannot load those itself);
+# `/wf-tier` sets the durable per-session tier ceiling without waking the model;
 # `/wf-status` reads the guard's decision telemetry and `/wf-stop` resets the
 # guard's steer chain and per-turn budget for the current session.
 #
@@ -188,8 +160,8 @@
 
 # ── shell ───────────────────────────────────────────────────────────────────
 
-# Same pair as the standard preset. With the OPS row unmounted these are the
-# only shell tools, and they are what the guard accepts as verification facts.
+# Same pair as the standard preset: official shell tools and the guard's
+# verification fact sources.
 - id: tool-bash
   name: '@deepseek-ai/dsh-tool-bash'
   disabled: !!js process.platform === 'win32'
@@ -212,6 +184,9 @@
 
 - id: tool-jobs
   name: '@deepseek-ai/dsh-tool-jobs'
+
+- id: tool-schedule
+  name: '@deepseek-ai/dsh-tool-schedule'
 
 # ── skills ──────────────────────────────────────────────────────────────────
 
@@ -272,29 +247,23 @@
 
           Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
 
-          Make the plan decision-complete and concise enough to scan quickly while detailed enough to execute without making design decisions:
-          - Begin with a **Context** section: why this change is being made — the problem or need it addresses, what prompted it, and the intended outcome.
-          - Include only your recommended approach, not all alternatives. If you are weighing a choice, give a recommendation with its main tradeoff instead of a survey.
-          - Name the critical files to be modified. For a change that repeats one pattern across many files, describe the pattern once and list a few representative paths rather than enumerating every file or line number.
-          - Identify public API, schema, data-flow, edge-case, and failure-mode changes.
-          - Reference the existing functions and utilities you found that should be reused, with their file paths.
-          - Include a **Verification** section describing how to test the changes end-to-end (running the code, tests, or tools).
+          Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, data-flow, edge cases, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
           When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+
+    # Same `planning` group on purpose: shares the isolated `planMode` instance
+    # that owns `exit_plan_mode` and `plan:policy` above.
+    - id: workflow-plan-bridge
+      name: ./plan-bridge.mjs
 
 # ── compaction ──────────────────────────────────────────────────────────────
 
 # `compaction-basic` reads `toolResultPruner` through `ctx.get`, so the pruner
 # shares this realm. `tokenMeter` stays host-plane: its projection units are
-# process-wide, so a preset must not own them.
-#
-# `workflow-compaction` runs AFTER the engine row and wraps the instance it
-# mounted. It replaces only the trailing summarization directive and strips the
-# `<analysis>` scratchpad, so threshold, retention, overflow recovery and
-# checkpoint locking stay exactly as the host defines them. It patches an
-# instance instead of subclassing because `@deepseek-ai/dsh-compaction-basic`
-# lives inside the DSH application archive and is not resolvable from the
-# profile — a failed import there would leave this group with no engine at all.
+# process-wide, so a preset must not own them. `auto: false` disables automatic
+# pressure, model-switch and overflow-retry compaction; manual `/compact` and
+# overflow failure reporting remain on the host engine. Half-window handoff
+# reminders live in `turn-guard.mjs` instead of a compaction wrapper.
 - id: compaction
   name: cordis:group
   group: true
@@ -304,9 +273,8 @@
   config:
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
-
-    - id: workflow-compaction
-      name: ./compaction.mjs
+      config:
+        auto: false
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
@@ -318,71 +286,45 @@
         headChars: 4096
         tailChars: 1024
 
-# ── delegation and workflows ────────────────────────────────────────────────
+# ── delegation ──────────────────────────────────────────────────────────────
 
-# The `subagents` registry and its spawn/fork backends are host-plane
-# singletons; this preset contributes the delegation TOOLS that resolve them.
-# `workflows` has no reader outside an agent, so every row touching it shares
-# one entry-local realm here.
-- id: delegation
-  name: cordis:group
-  group: true
-  isolate:
-    workflowEngine: true
+# Flat official subagent rows (mirrors DSH 0.4 `standard`). DSH removed the
+# `workflow` and `ralph` tools and engines in 0.3.0-rc.3, along with the
+# `workflowEngine` isolation realm.
+- id: tool-subagent-control
+  name: '@deepseek-ai/dsh-tool-subagent-control'
   config:
-    # In host 0.2.2+, list_agents is registered by tool-subagent-control's main
-    # entry; ./list-agents is no longer exported and would break the preset.
-    - id: tool-subagent-control
-      name: '@deepseek-ai/dsh-tool-subagent-control'
+    interrupt: false
 
-    - id: tool-subagent
-      name: '@deepseek-ai/dsh-tool-subagent'
-      config:
-        provider: spawn
-        toolName: subagent
-        modelSelection: true
-        modelDiscovery: true
-        backgroundMode: continuable
+- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: subagent
+    modelSelection: true
+    modelDiscovery: true
 
-    - id: tool-subagent-fork
-      name: '@deepseek-ai/dsh-tool-subagent'
-      config:
-        provider: fork
-        toolName: subagent_fork
-        backgroundMode: continuable
+- id: tool-subagent-fork
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: fork
+    toolName: subagent_fork
 
-    - id: tool-subagent-codex
-      name: '@deepseek-ai/dsh-tool-subagent'
-      disabled: true
-      config:
-        provider: codex
-        toolName: subagent_codex
-        backgroundMode: one-shot
-        maxDepth: provider-managed
+- id: tool-subagent-codex
+  name: '@deepseek-ai/dsh-tool-subagent'
+  disabled: true
+  config:
+    provider: codex
+    toolName: subagent_codex
+    maxDepth: provider-managed
 
-    - id: tool-subagent-claude-code
-      name: '@deepseek-ai/dsh-tool-subagent'
-      disabled: true
-      config:
-        provider: claude-code
-        toolName: subagent_claude_code
-        backgroundMode: one-shot
-        maxDepth: provider-managed
-
-    - id: workflow-ptc
-      name: '@deepseek-ai/dsh-workflow-ptc'
-      config:
-        provider: spawn
-
-    - id: tool-workflow
-      name: '@deepseek-ai/dsh-tool-workflow'
-
-    - id: tool-ralph
-      name: '@deepseek-ai/dsh-tool-ralph'
-      disabled: true
-      config:
-        subagentProvider: spawn
-        maxRounds: 64
+- id: tool-subagent-claude-code
+  name: '@deepseek-ai/dsh-tool-subagent'
+  disabled: true
+  config:
+    provider: claude-code
+    toolName: subagent_claude_code
+    maxDepth: provider-managed
 
 # ── remaining model-facing rows ─────────────────────────────────────────────
 

@@ -18,7 +18,6 @@ import { join } from 'node:path'
 
 import * as behavior from '../preset/behavior.mjs'
 import * as commands from '../preset/commands.mjs'
-import * as compaction from '../preset/compaction.mjs'
 import * as taskBoard from '../preset/task-board.mjs'
 import * as turnGuard from '../preset/turn-guard.mjs'
 
@@ -131,7 +130,7 @@ await checkAsync('turn guard steers once on an unproven edit and stays silent ot
   assert.equal(steers[0].source.kind, 'workflow-turn-guard')
 
   const quiet = fakeContext()
-  turnGuard.apply(quiet, { evidence: false, unstick: false, escalate: false, persist: false })
+  turnGuard.apply(quiet, { evidence: false, unstick: false, escalate: false, handoffReminder: false })
   const quietSteers = []
   await quiet.handlers.get('agent/turn-stopping')({
     agent: { session: session('smoke-quiet'), steer: message => quietSteers.push(message) },
@@ -243,70 +242,6 @@ await checkAsync('the task-board row never enables Team by itself', async () => 
   assert.deepEqual(calls.filter(name => name === 'setEnabled'), [], 'status 不得改动 Team 开关')
 })
 
-// ---- workflow-compaction ----
 
-function fakeEngine(calls) {
-  return {
-    ctx: { llm: { stream(options) { calls.push(options); return 'streamed' } } },
-    async summarize() {
-      this.ctx.llm.stream({
-        messages: [
-          { role: 'user', content: [{ type: 'text', text: 'first' }] },
-          { role: 'user', content: [{ type: 'text', text: 'host directive' }] },
-        ],
-      })
-      return { summary: [{ type: 'text', text: '<analysis>scratch</analysis><summary>checkpoint</summary>' }] }
-    },
-  }
-}
-
-await checkAsync('compaction wraps the mounted engine and strips the scratchpad', async () => {
-  const calls = []
-  const engine = fakeEngine(calls)
-  const original = engine.summarize
-  const ctx = fakeContext({ compaction: engine })
-
-  compaction.apply(ctx)
-  assert.notEqual(engine.summarize, original, 'summarize must be wrapped')
-  assert.equal(ctx.effects.length, 1)
-
-  const result = await engine.summarize({}, null, undefined)
-  assert.equal(calls.length, 1)
-  const messages = calls[0].messages
-  assert.equal(messages.length, 2, 'only the trailing directive is replaced')
-  assert.equal(messages[0].content[0].text, 'first')
-  assert.match(messages[1].content[0].text, /工作流状态/)
-  assert.deepEqual(result.summary, [{ type: 'text', text: 'checkpoint' }])
-})
-
-check('compaction never stacks two wrappers and restores the original', () => {
-  const engine = fakeEngine([])
-  const original = engine.summarize
-  const first = compaction.patchCompactionEngine(engine)
-  assert.equal(typeof first, 'function')
-  assert.equal(compaction.patchCompactionEngine(engine), undefined, 'a second patch must be a no-op')
-  first()
-  assert.equal(engine.summarize, original)
-})
-
-check('compaction degrades to the host behaviour when the engine is missing', () => {
-  const ctx = fakeContext()
-  compaction.apply(ctx)
-  assert.equal(ctx.effects.length, 0)
-  assert.equal(ctx.warnings.length, 1)
-
-  const hookless = fakeContext({ compaction: { name: 'engine-without-summarize' } })
-  compaction.apply(hookless)
-  assert.equal(hookless.effects.length, 0)
-  assert.equal(hookless.warnings.length, 1)
-})
-
-check('the compaction directive keeps the pruned-result and user-message rules', () => {
-  const text = compaction.WORKFLOW_COMPACTION_INSTRUCTION
-  assert.match(text, /tool result middle pruned/)
-  assert.match(text, /所有用户消息/)
-  assert.match(text, /工作流状态/)
-  assert.match(text, /证据有时效/)
-})
 
 console.log(`\n${passed} checks passed`)

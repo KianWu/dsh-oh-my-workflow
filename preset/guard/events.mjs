@@ -173,21 +173,6 @@ export function toolOutcomes(events) {
   return outcomes
 }
 
-/** The bounded OPS outcome facts persisted as `event.data.meta.opsOutcome`. */
-export function opsOutcomeOf(outcome) {
-  const candidates = [
-    outcome?.meta?.opsOutcome,
-    outcome?.meta?.presentationMeta?.opsOutcome,
-    outcome?.message?.meta?.opsOutcome,
-  ]
-  return candidates.find(isRecord) ?? null
-}
-
-/** The process facts OPS persists for `ops_bash` as `meta.opsShell`. */
-export function opsShellOf(outcome) {
-  return isRecord(outcome?.meta?.opsShell) ? outcome.meta.opsShell : null
-}
-
 /** Every path-like value a tool call named, deduplicated and in call order. */
 export function pathsFromArguments(args) {
   if (!isRecord(args)) return []

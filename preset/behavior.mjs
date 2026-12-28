@@ -18,8 +18,8 @@
  * reading instead of asking, finish the whole task in one turn, never re-derive
  * established facts, prefer editing over rewriting, and brief a subagent like a
  * colleague who just walked in. They are written for this preset's own routing
- * model (three tiers, evidence-first, OPS tool surface), not translated from
- * another product's prompt.
+ * model (three ceiling-bounded tiers, evidence-first, official tool surface), not
+ * translated from another product's prompt.
  *
  * @module dsh-oh-my-workflow/behavior
  */
@@ -71,7 +71,7 @@ export const WORKFLOW_BEHAVIOR = `# 工作方式
 - 结论先行。第一句回答「发生了什么」或「发现了什么」，细节和推理放后面。
 - 可读性优先于简短。要短就少写不改变用户下一步动作的细节，而不是把话压成碎片、缩写或箭头链。
 - 简单问题用散文直接答，不要套标题和章节。表格只用于简短的可枚举事实，解释放在表格外的正文里。
-- 不要叙述你的内部权衡过程。不要主动创建计划、决策、分析文档——快速档不建过程文档，标准/深入档的过程记录按分档规则落到 \`.agent/workflow/\`，那是路由的交付物，不属于本条的禁令。
+- 不要叙述你的内部权衡过程。不要主动创建计划、决策、分析文档——快速档不建过程文档，标准档不写详细计划文档，只有深入档和按需启用的长任务把过程记录落到 \`.agent/workflow/\`，那是路由的交付物，不属于本条的禁令。
 - 引用代码用 \`路径:行号\`，用户可以点击跳转。
 - 不要在工具调用前用冒号收尾（不要写「我先读一下这个文件：」再接工具调用），用句号。
 
@@ -105,7 +105,7 @@ export const WORKFLOW_BEHAVIOR = `# 工作方式
 ## 边界
 
 - 计划模式激活期间，宿主的 plan:policy 段（order 500，晚于本节渲染）优先于本节的推进规则：只探索不实现，等用户批准计划后再动手。
-- 分档路由要求先澄清/建模/写规格并经用户确认的深入档任务，属于「下一步必须由用户决定」，先交回再继续，不受本节「信息足够就动手」约束。
+- 分档路由要求深入档走原生计划评审、经用户在评审卡上批准后才执行的，属于「下一步必须由用户决定」，先交回再继续，不受本节「信息足够就动手」约束。
 - 本节规则与上面的分档路由、验证纪律、交付授权同时生效，不互相覆盖。冲突时以用户的明确要求为准。`
 
 /**

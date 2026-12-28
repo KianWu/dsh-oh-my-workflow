@@ -13,38 +13,14 @@
  * the turn guard. 0.4.0 and 0.4.1 both shipped a preset that could not mount;
  * this is the check that would have caught them before a user did.
  *
- *   node scripts/host-smoke.mjs [--host-root <解包后的 dsh 目录>] [--ops-dir <dsh-ops 安装目录>] [--keep] [--strict]
+ *   node scripts/host-smoke.mjs [--host-root <DSH 0.4 解包后的 dsh 目录>] [--keep] [--strict]
  *
- * Without a readable host the script prints SKIP and exits 0, exactly like
- * verify-mount and verify-host-contract.
- *
- * 0.5.0 does NOT mount the OPS integration row (see below), so the two OPS
- * checks that used to depend on dsh-ops are now independent of it: the prompt
- * section and tool-surface assertions are inverted to prove the official
- * surface instead. A machine without dsh-ops therefore skips nothing here.
- * `--strict` (used by `prepublishOnly`) still turns any remaining skip into a
- * failure, so a release gate never accepts "skipped" as "passed".
- *
- * ── 为什么 OPS 行被摘除（0.5.0 的决定），以及本脚本现在断言什么 ────────────
- *
- * dsh-ops@0.5.7 `lib/integration/diagnostics.js` 的 `attach(agent)` 去重
- * **非幂等**：守卫读 `entries.has(agent)`，写入 `entries.set(agent, …)` 却在
- * `await agent.ctx.plugin(...)` **之后**。四个 `reconcile()` 触发源里有三个是
- * 不 await 的（`ownScopes` 变化、`session/event` + `agent-preset/selected`、
- * `gate.watch` 绑定变化），两个落进同一个 await 窗口就会把 `ops_status` 注册
- * 两次，宿主 fatal：`tool "ops_status" is already registered in this scope`。
- *
- * 只有装了这一行的预设会踩到：内置 mode 是 minimal / standard / ptc /
- * ops-ptc / cordis，`workflow` 不在其中，所以我们声明了 `preset: 'workflow'`
- * 的外部 binding，加上 workflow 会话会写 `agent-preset/selected`，必然重叠。
- * 配置面也无法规避：`mountDiagnostics()` 在 `if (config.enabled)` 之前无条件
- * 调用，`ops_status` 全仓只有一处注册，`consumer/options.js` 没有 diagnostics
- * 开关。因此 0.5.0 摘掉这一行（文件保留），并让本脚本断言**相反的事实**：
- * 没有 dsh-ops 提示词段、准入面里没有 `ops_*`、官方 shell 与 read/write/
- * edit/glob/grep 齐全。
- *
- * 恢复条件：上游把 `attach()` 改成幂等（或把 `void reconcile()` 串行化）后，
- * 把该行加回 `preset/agent.cordis.yml`，并把下面两项检查改回肯定形式。
+ * Boots a temporary DSH 0.4 profile with this bundle, mounts a real Agent on
+ * the `workflow` preset, and checks preset mount, prompt + tier-cap context,
+ * skills, /wf-* and /compact commands, official-only tool surface (no ops_*,
+ * no retired workflow/ralph), tier-ceiling tool guard, guard steer and
+ * telemetry, client snapshot, Team task board and worktree composition.
+ * `--strict` turns any skip into a failure.
  */
 import { randomUUID } from 'node:crypto'
 import {
@@ -57,7 +33,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -68,11 +44,7 @@ const option = (name, fallback) => {
   return at >= 0 && argv[at + 1] !== undefined ? argv[at + 1] : fallback
 }
 
-const hostRoot = option('--host-root', process.env.DSH_ROOT ?? join(ROOT, '..', '.tmp', 'dsh-asar', 'dsh'))
-const opsDir = option(
-  '--ops-dir',
-  process.env.DSH_OPS_DIR ?? join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-ops'),
-)
+const hostRoot = option('--host-root', process.env.DSH_ROOT ?? join(ROOT, '..', '.tmp', 'dsh-asar-0.4.0-rc.1', 'dsh'))
 const keep = argv.includes('--keep')
 const strict = argv.includes('--strict')
 
@@ -81,6 +53,14 @@ const hostModule = (...segments) => pathToFileURL(join(hostRoot, 'node_modules',
 if (!existsSync(join(hostRoot, 'node_modules', '@deepseek-ai'))) {
   console.log('SKIP 没找到可读的 DSH 安装；设置 DSH_ROOT=<app.asar 解包后的 dsh 目录> 后重跑')
   process.exit(0)
+}
+
+const hostVersion = (() => {
+  try { return JSON.parse(readFileSync(join(hostRoot, 'package.json'), 'utf8')).version } catch { return null }
+})()
+if (typeof hostVersion !== 'string' || !hostVersion.startsWith('0.4.')) {
+  console.error(`hostRoot 指向的不是 DSH 0.4.x（实际 ${hostVersion}）：${hostRoot}`)
+  process.exit(1)
 }
 
 let passed = 0
@@ -142,19 +122,7 @@ writeFileSync(join(profileDir, 'package.json'), `${JSON.stringify({
 // The bundle must resolve from the profile's own node_modules: that is the
 // path the preset's `cordis:include` steps through.
 symlinkSync(ROOT, join(profileDir, 'node_modules', 'dsh-oh-my-workflow'), 'junction')
-// dsh-ops is a peer dependency that already exists in the user's desktop
-// profile. Linking it into a temp directory is refused by the sandbox, so the
-// smoke points the bundle's documented fallback at that install instead: the
-// rows resolve their peer through the profile's own resolver, which is exactly
-// the path a `link:` development install takes.
-//
-// 0.5.0 no longer mounts the `ops-integration` row, but `turn-guard.mjs` still
-// imports `dsh-ops/integration` at load time (the guard keeps OPS as a soft
-// dependency: `SHELL_TOOLS` lists `ops_bash`, `mutations.mjs` reads
-// `meta.opsOutcome`). So the peer still has to be resolvable for the preset to
-// mount, and the OPS checks below no longer depend on it being present.
-const opsAvailable = existsSync(join(opsDir, 'package.json'))
-if (opsAvailable) process.env.DSH_PROFILE_DIR = dirname(opsDir)
+// The preset now mounts only official host tools: no dsh-ops peer is needed.
 
 // The preset registry row lives in the web bundle; a headless-shaped profile
 // needs it explicitly before any preset can be declared or mounted.
@@ -188,7 +156,7 @@ const appBoot = await import(hostModule('dsh-app-boot', 'lib', 'index.js'))
 const { scopeOf: mirroredScopeOf } = await import(pathToFileURL(join(ROOT, 'preset', 'commands.mjs')).href)
 // The client-support row's snapshot builder, imported the same way: the row
 // itself is mounted by the bundle, and this is its data path.
-const { buildSnapshot, SNAPSHOT_PATH } = await import(pathToFileURL(join(ROOT, 'preset', 'client-support.mjs')).href)
+const { buildSnapshot, exportLatestPlan, SNAPSHOT_PATH } = await import(pathToFileURL(join(ROOT, 'preset', 'client-support.mjs')).href)
 const environment = typeof appBoot.loadLayeredEnv === 'function' ? appBoot.loadLayeredEnv('dsh') : undefined
 
 let shutdown = null
@@ -214,11 +182,9 @@ try {
     return `${workflow.name ?? 'workflow'}（共 ${list.length} 个预设）`
   })
 
-  // The host's own creation path mounts the preset inside `setup`, i.e. before
-  // `agent/created` is announced. Mounting afterwards (the obvious reading of
-  // `agentLoop.create`) leaves every `agent/created` observer — dsh-ops'
-  // Native publication among them — permanently unattached, which is exactly
-  // how an earlier revision of this script lost every `ops_*` tool.
+  // The host's own creation path runs `setup` before `agents.enter` and
+  // `agents.announce` (`agent/created`), so preset-scoped rows and observers
+  // attach before the agent starts running.
   let selection = { provider: 'deepseek', model: 'deepseek-chat' }
   try {
     const current = ctx.get('agentDefaultModel')?.currentSelection?.()
@@ -270,38 +236,23 @@ try {
     return `${text.length} 字符，${sections.length} 段`
   })
 
-  // 0.5.0 does NOT mount `preset/ops-integration.mjs`: dsh-ops@0.5.7
-  // `lib/integration/diagnostics.js` de-duplicates `attach(agent)` with
-  // `entries.has(agent)` but writes `entries.set(...)` only after
-  // `await agent.ctx.plugin(...)`, so two of the four fire-and-forget
-  // `reconcile()` triggers land in that window and register `ops_status` twice —
-  // the host dies with `tool "ops_status" is already registered in this scope`.
-  // A workflow session always hits it, and `mountDiagnostics` runs before
-  // `config.enabled`, so there is no config escape. The two OPS assertions that
-  // used to live here ("the OPS prompt sections are non-empty", "resident OPS
-  // tools are admitted and official read/glob/grep are deduplicated") are now
-  // inverted rather than deleted: the absence is the contract, and re-adding the
-  // row without fixing upstream must fail this gate.
-  //
-  // Restore condition: make `attach()` idempotent upstream, re-mount the row,
-  // and turn these two checks back into their positive form.
-  await check('the OPS integration row is NOT mounted, so its prompt sections are absent', async () => {
-    const assembly = await agent.ctx.get('systemPrompt').assemble({ scope, agent, modelSelection: selection })
+  await check('no dsh-ops prompt sections and own workflow sections render', async () => {
+    const assembly = await agent.ctx.get('systemPrompt').assemble({ scope, session: agent.session, agent, modelSelection: selection })
     const sections = assembly.sections ?? []
-    const names = ['dsh-ops:tool-bash:workflow', 'dsh-ops:repository-tooling:preset-workflow']
-    const present = names.filter(name => sections.some(section => section.name === name))
-    must(present.length === 0, `OPS 提示词段竟然还在（该行已被摘除）：${present.join(', ')}`)
-    // The row is gone but the preset must still render its own guidance: a
-    // silently empty prompt is the other way this could regress.
-    must(sections.length > 0, '提示词里一段都没有（预设没挂上）')
-    return `无 dsh-ops 段（共 ${sections.length} 段，来自预设自身）`
+    const opsSections = sections.filter(section => String(section.name).includes('dsh-ops'))
+    must(opsSections.length === 0, `出现了 dsh-ops 提示词段：${opsSections.map(s => s.name).join(', ')}`)
+    must(sections.length > 0, '提示词里一段都没有')
+    return `无 dsh-ops 段（共 ${sections.length} 段）`
   })
 
-  await check('the compaction wrapper is installed on the host engine', () => {
+  await check('preset compaction engine disables auto compaction and keeps manual compact', () => {
     const engine = presetService('compaction')
     must(engine !== undefined, '预设作用域里没有 compaction 服务')
-    must(engine[Symbol.for('dsh-oh-my-workflow.compaction.patched')] === true, '宿主引擎没有被本包的指令包装')
-    return 'summarize 已包装'
+    must(engine.config?.auto === false, `compaction-basic 的 auto 应为 false，实际 ${String(engine.config?.auto)}`)
+    must(typeof engine.compactNow === 'function', 'compaction 引擎缺少手动 compactNow')
+    const names = ctx.get('commands').list(agent).map(descriptor => descriptor.name)
+    must(names.includes('compact'), '命令列表里没有 /compact（手动兜底丢失）')
+    return 'auto:false；compactNow 与 /compact 均可用'
   })
 
   await check('the skill catalog exposes every bundled skill', async () => {
@@ -324,7 +275,7 @@ try {
     // so this also fails if a command is renamed without a decision.
     const registered = new Set(commands.list(agent).map(descriptor => descriptor.name))
     const expected = ['wf-spec', 'wf-tickets', 'wf-implement', 'wf-implement-spec', 'wf-architecture',
-      'wf-route', 'wf-init', 'wf-verify', 'wf-review', 'wf-handoff', 'wf-status', 'wf-stop']
+      'wf-route', 'wf-tier', 'wf-init', 'wf-verify', 'wf-review', 'wf-handoff', 'wf-status', 'wf-stop']
     const missing = expected.filter(name => !registered.has(name))
     must(missing.length === 0, `预设作用域里缺少命令：${missing.join(', ')}（共 ${registered.size} 个命令）`)
     return `${expected.length} 个 /wf-* 命令`
@@ -337,33 +288,25 @@ try {
   // `tool-fs-search` row would quietly weaken evidence and must fail here.
   await check('the official tool surface is complete and no ops_* tool is admitted', async () => {
     const tools = agent.ctx.get('tools')
-    const registered = new Set(tools.schemas(scope).map(schema => schema.name))
+    // 0.3.0 replaced the step-time tool pipeline (`schemas()` / `resolve()` /
+    // `definitions()`) with root tool registries plus per-Agent additions, so
+    // the entries one scope sees ARE what a step without its own declarations
+    // sends the model. There is no second "admitted" list to compare against.
+    const admitted = new Set(tools.getAll(scope).map(definition => definition.name))
     // `tool-bash` / `tool-pwsh` are platform-gated rows: on Windows the bash row
     // is disabled and vice versa. Require exactly one shell, the way the preset
     // declares it, instead of both.
-    const shells = ['bash', 'pwsh'].filter(name => registered.has(name))
-    must(shells.length === 1, `官方 shell 应恰好注册一个（按平台），实际：${shells.join(', ') || '无'}（共 ${registered.size} 个工具）`)
+    const shells = ['bash', 'pwsh'].filter(name => admitted.has(name))
+    must(shells.length === 1, `官方 shell 应恰好注册一个（按平台），实际：${shells.join(', ') || '无'}（共 ${admitted.size} 个工具）`)
     const official = ['read', 'write', 'edit', 'glob', 'grep']
-    const missing = official.filter(name => !registered.has(name))
-    must(missing.length === 0, `注册面缺少官方文件工具：${missing.join(', ')}（共 ${registered.size} 个）`)
-    must(registered.has('skill'), '注册面缺少 skill 工具')
-
-    // Admission is what the model actually sees.
-    const toolSet = await tools.resolve({
-      agent,
-      modelSelection: selection,
-      signal: new AbortController().signal,
-    })
-    try {
-      const admitted = new Set(tools.definitions(agent, toolSet).map(definition => definition.name))
-      const missingAdmitted = [...shells, ...official].filter(name => !admitted.has(name))
-      must(missingAdmitted.length === 0, `准入面缺少官方工具：${missingAdmitted.join(', ')}`)
-      const ops = [...admitted].filter(name => name.startsWith('ops_'))
-      must(ops.length === 0, `准入面里出现了 ops_* 工具（该行已被摘除）：${ops.join(', ')}`)
-      return `${admitted.size} 个准入工具（官方 shell=${shells[0]}，read/write/edit/glob/grep 齐全，无 ops_*）`
-    } finally {
-      toolSet.dispose()
-    }
+    const missing = official.filter(name => !admitted.has(name))
+    must(missing.length === 0, `准入面缺少官方文件工具：${missing.join(', ')}（共 ${admitted.size} 个）`)
+    must(admitted.has('skill'), '准入面缺少 skill 工具')
+    const ops = [...admitted].filter(name => name.startsWith('ops_'))
+    must(ops.length === 0, `准入面里出现了 ops_* 工具：${ops.join(', ')}`)
+    for (const retired of ['workflow', 'ralph']) must(!admitted.has(retired), `准入面里出现了已退役工具 ${retired}`)
+    for (const delegate of ['subagent', 'subagent_fork']) must(admitted.has(delegate), `准入面缺少委派工具 ${delegate}`)
+    return `${admitted.size} 个准入工具（官方 shell=${shells[0]}，read/write/edit/glob/grep 齐全，无 ops_*/workflow/ralph，subagent 可用）`
   })
 
   await check('a synthetic unproven turn produces exactly one guard steer', async () => {
@@ -416,6 +359,9 @@ try {
     must(snapshot.options !== null, '快照里没有生效选项（守卫没有记录）')
     must(snapshot.options.maxSteersPerChain === 4, `maxSteersPerChain=${String(snapshot.options.maxSteersPerChain)}`)
     must(snapshot.options.evidence === true, '生效选项里 evidence 应为 true')
+    must(['quick', 'standard', 'deep'].includes(snapshot.tierCap), `snapshot.tierCap=${String(snapshot.tierCap)}`)
+    must(snapshot.context !== null && typeof snapshot.context === 'object' && 'ratio' in snapshot.context, '快照缺少 context.ratio 字段')
+    must(snapshot.context.handoffThreshold === 0.5, `handoffThreshold=${String(snapshot.context.handoffThreshold)}`)
 
     const unknown = await buildSnapshot(ctx, 'no-such-session', { telemetry: false })
     must(unknown.workflow === false && unknown.chain === null, '未知会话不该拿到守卫事实')
@@ -512,9 +458,7 @@ try {
     must(message.source?.kind === 'workflow-command', `source.kind=${String(message.source?.kind)}`)
     must(message.source?.command === 'wf-route', `source.command=${String(message.source?.command)}`)
 
-    // The tier chip's only real action: `/wf-route <档位>` with an argument.
-    // The host parses name + rawInput out of the line, so this is the live
-    // proof that clicking the chip reaches the model as a request, not a switch.
+    // `/wf-route` with an argument still loads the routing skill as a user command.
     injected.length = 0
     const withArgs = await ctx.get('commands').execute(agent, '/wf-route 深入', [], new AbortController().signal)
     must(withArgs !== undefined, '/wf-route 深入 没有被宿主解析到')
@@ -524,6 +468,93 @@ try {
     must(argsText.includes('用户通过 /wf-route 传入的参数'), '带参数的注入没有携带参数文本块')
     must(argsText.includes('深入'), '带参数的注入没有带上档位本身')
     return `${text.length} 字符，source=${message.source.kind}/${message.source.command}；带参数执行也注入成功`
+  })
+
+  await check('/wf-tier persists cap without waking model, refreshes context and enforces tool guard', async () => {
+    const commands = ctx.get('commands')
+    const signal = new AbortController().signal
+    const steers = []
+    agent.steer = message => { steers.push(message) }
+
+    const invalid = await commands.execute(agent, '/wf-tier 不存在的档位', [], signal)
+    must(invalid !== undefined && invalid.result.kind === 'error', '/wf-tier 非法参数应返回 error')
+
+    const deepRun = await commands.execute(agent, '/wf-tier 深入', [], signal)
+    must(deepRun !== undefined && deepRun.result.kind === 'success', `/wf-tier 深入 失败：${deepRun?.result?.text ?? ''}`)
+    must(steers.length === 0, `/wf-tier 不应 steer 唤醒模型，实际 ${steers.length} 次`)
+    const loggedRun = agent.session.snapshotEvents().some(event =>
+      event.type === 'command/run' && event.data?.name === 'wf-tier' && String(event.data?.args).trim() === '深入')
+    must(loggedRun, 'command/run 事件没有记录 data.args = 深入')
+
+    const deepAssembly = await agent.ctx.get('systemPrompt').assemble({ scope, session: agent.session, agent, modelSelection: selection })
+    const deepCtx = (deepAssembly.contexts ?? []).find(item => item.name === 'workflow:tier-cap')
+    must(deepCtx !== undefined && deepCtx.text.includes('当前上限为深入'), '动态上下文没有反映深入上限')
+
+    const tools = agent.ctx.get('tools')
+    const execFor = (filePath, id) => ({
+      callId: id,
+      rootCallId: id,
+      token: Symbol('omw-smoke-guard'),
+      name: 'write',
+      arguments: { file_path: filePath, content: 'x' },
+      agent,
+      signal: new AbortController().signal,
+    })
+    const planPath = join(projectDir, '.agent', 'workflow', 'plans', 'probe.md')
+    const deepPlanDenial = tools.checkGuards(execFor(planPath, 'smoke-deep'))
+    must(deepPlanDenial !== undefined && String(deepPlanDenial.reason).includes('原生评审'), '深入上限也不应自动写 plans/ 文件夹')
+    must(tools.checkGuards(execFor(join(projectDir, 'src', 'index.ts'), 'smoke-src')) === undefined, '非原生计划模式下源码文件写入不应被档位守卫拦截')
+
+    const stdRun = await commands.execute(agent, '/wf-tier 标准', [], signal)
+    must(stdRun?.result?.kind === 'success', '/wf-tier 标准 失败')
+    const denial = tools.checkGuards(execFor(planPath, 'smoke-std'))
+    must(denial !== undefined && String(denial.reason).includes('plans/'), `标准上限未拦截 plans 写入：${JSON.stringify(denial)}`)
+    must(tools.checkGuards(execFor(join(projectDir, '.agent', 'workflow', 'handoff', 'ok.md'), 'smoke-handoff')) === undefined, '交接文档不应被守卫拦截')
+    return '上限写入日志且不唤醒模型；上下文与 checkGuards 随上限实时变化'
+  })
+
+  await check('workflow_plan bridge shares isolated planMode instance and offers exit_plan_mode', async () => {
+    const commands = ctx.get('commands')
+    const sig = new AbortController().signal
+    const up = await commands.execute(agent, '/wf-tier 深入', [], sig)
+    must(up?.result?.kind === 'success', '桥接测试前置 /wf-tier 深入 失败')
+    const tools = agent.ctx.get('tools')
+    const before = tools.getAll(scope).map(d => d.name)
+    must(before.includes('workflow_plan'), '工具面缺少 workflow_plan（plan-bridge 行未挂载）')
+    const planTool = tools.get('workflow_plan', scope)
+    must(planTool !== undefined && typeof planTool.execute === 'function', '取不到 workflow_plan 工具定义')
+
+    const outcome = await planTool.execute({}, { agent })
+    must(outcome !== undefined && outcome.active === true, `workflow_plan 未激活计划模式：${JSON.stringify(outcome)}`)
+    const pm = presets.serviceFor(agent, 'planMode') ?? agent.ctx.get('planMode')
+    must(pm !== undefined && typeof pm.get === 'function', 'presetService 取不到 planMode')
+    const st = pm.get(agent)
+    must(st.active === true || st.pending === true, `预设隔离 planMode 实例状态未变化（实例不一致？）：${JSON.stringify(st)}`)
+    const after = tools.getAll(scope).map(d => d.name)
+    must(after.includes('exit_plan_mode'), '进入计划模式后工具面仍没有 exit_plan_mode')
+
+    // Clean up queued/active selection so subsequent checks run in normal mode.
+    pm.set(agent, false)
+    await commands.execute(agent, '/wf-tier 标准', [], sig)
+    return `status=${outcome.status}；planMode 隔离实例同步生效，exit_plan_mode 已进入工具面`
+  })
+
+  await check('manual export writes a local .md from a real logged exit_plan_mode call without overwrite', async () => {
+    agent.session.append('tool/call', {
+      turn: 1,
+      step: 9,
+      callId: 'smoke-exit-plan-1',
+      name: 'exit_plan_mode',
+      arguments: JSON.stringify({ plan: '# 冒烟评审计划\n\n1. 第一步\n2. 第二步' }),
+    })
+    const exportDir = join(home, 'exported-plans')
+    const r1 = await exportLatestPlan(ctx, agent.session.id, exportDir)
+    must(r1.ok === true && existsSync(r1.value.path), `导出失败：${JSON.stringify(r1)}`)
+    must(r1.value.path.startsWith(exportDir), `导出不落在指定目录：${r1.value.path}`)
+    must(readFileSync(r1.value.path, 'utf8').startsWith('# 冒烟评审计划'), '导出文件内容不是计划 Markdown')
+    const r2 = await exportLatestPlan(ctx, agent.session.id, exportDir)
+    must(r2.ok === true && r2.value.path !== r1.value.path && existsSync(r1.value.path), '第二次导出覆盖或冲突了第一次的文件')
+    return `已导出 2 份互不覆盖的 .md（${r1.value.title}）`
   })
 
   await check('the commands stay inside the preset scope', async () => {
@@ -566,7 +597,9 @@ try {
       must(typeof teams[method] === 'function', `agentTeams 缺少 ${method}（宿主契约变了）`)
     }
     // And the four task tools ship with it.
-    const names = new Set(ctx.get('tools').schemas(scope).map(schema => schema.name))
+    // They live in the row's AgentToolRegistry; its unscoped view lists every
+    // registered tool even while no Agent has been given any of them.
+    const names = new Set(ctx.get('tools').getAll(undefined).map(definition => definition.name))
     const missing = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'].filter(name => !names.has(name))
     must(missing.length === 0, `工具面缺少 Team 任务工具：${missing.join(', ')}`)
     return '服务 6 个方法 + 4 个 team_task_* 工具都在'
@@ -577,11 +610,15 @@ try {
     // must stay the user's. A fresh workflow session must read as disabled.
     const teams = ctx.get('agentTeams')
     must(teams.isEnabled(agent) === false, '新会话的 Team 开关不是关闭状态 —— 预设偷偷打开了 Team')
-    // The task tools resolve their availability at step preparation, so a
-    // disabled session must not admit them either.
-    const names = new Set(ctx.get('tools').schemas(scope).map(schema => schema.name))
-    must(names.has('team_task_create'), 'team_task_create 没有注册（那就无法验证可见性）')
-    return '新会话 isEnabled=false；/wf-board on 之前不打开'
+    // 0.3.0 adds the tools per Agent instead of gating them per step: the row
+    // must be registered (otherwise there is nothing to test) while this
+    // Agent's own view must not list any of them.
+    const registered = new Set(ctx.get('tools').getAll(undefined).map(definition => definition.name))
+    must(registered.has('team_task_create'), 'team_task_create 没有注册（那就无法验证可见性）')
+    const visible = new Set(agent.ctx.get('tools').getAll(scope).map(definition => definition.name))
+    const leaked = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'].filter(name => visible.has(name))
+    must(leaked.length === 0, `未启用 Team 的会话竟然能看到：${leaked.join(', ')}`)
+    return '新会话 isEnabled=false；/wf-board on 之前工具面里没有 team_task_*'
   })
 
   // A ticket set on disk, in the shape `to-tickets` writes.
@@ -708,9 +745,9 @@ try {
     const worktrees = ctx.get('worktrees')
     must(worktrees === undefined, '本 profile 竟然有 worktrees 服务（overlay 没插它，说明 base 现在自带）')
 
-    const tools = agent.ctx.get('tools')
-    const names = new Set(tools.schemas(scope).map(schema => schema.name))
-    must(!names.has('create_worktree'), '工具面里有 create_worktree，但服务不存在（状态不一致）')
+    const names = new Set(agent.ctx.get('tools').getAll(scope).map(definition => definition.name))
+    must(!names.has('enter_worktree') && !names.has('exit_worktree'),
+      '工具面里有 worktree 工具，但服务不存在（状态不一致）')
 
     // The landing point for the persona line must still be there: the skill
     // tells the model what to do without the tool.
@@ -724,11 +761,11 @@ try {
     const body = String(text.content ?? '')
     must(body.includes('没有该能力时怎么降级'), '技能里没有降级章节')
     must(body.includes('改成串行'), '技能没有给出串行降级')
-    must(body.includes('create_worktree'), '技能没有点名真实工具（没有能力时也要说清缺什么）')
-    return 'worktrees 缺席、create_worktree 不可见；预设照常挂载，st-worktree 明说降级路径'
+    must(body.includes('enter_worktree'), '技能没有点名真实工具（没有能力时也要说清缺什么）')
+    return 'worktrees 缺席、enter_worktree / exit_worktree 不可见；预设照常挂载，st-worktree 明说降级路径'
   })
 
-  await check('with the worktree bundle mounted, worktrees and create_worktree appear', async () => {
+  await check('with the worktree bundle mounted, worktrees and enter/exit_worktree appear', async () => {
     // The OTHER state. The bundle is not in `dsh-base`, so it has to be composed
     // in: a second profile with the same base + this bundle + the worktree
     // rows. Both packages exist in the host's node_modules (checked below), and
@@ -777,8 +814,9 @@ try {
       }
 
       // The tool is the only surface the model gets: no list, no remove.
-      const names = new Set(wtCtx.get('tools').schemas(undefined).map(schema => schema.name))
-      must(names.has('create_worktree'), `工具面里没有 create_worktree（共 ${names.size} 个）`)
+      const names = new Set(wtCtx.get('tools').getAll(undefined).map(definition => definition.name))
+      must(names.has('enter_worktree') && names.has('exit_worktree'),
+        `工具面里没有 enter_worktree / exit_worktree（共 ${names.size} 个）`)
       must(!names.has('list_worktrees') && !names.has('remove_worktree'),
         '宿主多了 worktree 的 list/remove 工具 —— st-worktree 的收尾说明要改')
 
@@ -803,7 +841,7 @@ try {
       })).agent
       const skills = await wtAgent.ctx.get('skills').list({ scope: scopeOf(wtAgent.ctx), cwd: projectDir })
       must(skills.some(skill => skill.name === 'st-worktree'), 'worktree profile 的技能目录里没有 st-worktree')
-      return 'worktrees 服务（create/restore/cleanupOf）+ create_worktree 工具可见；workflow 预设照常挂载'
+      return 'worktrees 服务（create/restore/enter/exit/cleanupOf）+ enter_worktree / exit_worktree 可见；workflow 预设照常挂载'
     } finally {
       try {
         await wtBooted?.shutdown?.shutdown?.(0)
@@ -827,7 +865,7 @@ try {
 }
 
 if (failures.length === 0) {
-  console.log(`\n✅ 真实宿主冒烟通过（${passed} 项）：预设挂载（0.5.0 不挂 OPS 行）、提示词渲染、压缩包装、技能目录、命令面（含真实执行与作用域隔离）、官方工具面（bash/pwsh + read/write/edit/glob/grep 齐全，无 ops_*）、守卫 steer 与遥测、客户端支持行快照、宿主观测改动（真实 workspaceChanges 服务可用）、任务板（agentTeams 在 base 层、预设不自动开 Team、/wf-board 真实建任务且幂等、映射写在 DSH home）、并行隔离两态（worktree 缺席时预设照常挂载并明说降级；overlay 装上后 worktrees 服务与 create_worktree 可见）都在活宿主里成立`)
+  console.log(`\n✅ 真实宿主冒烟通过（${passed} 项）：0.4 预设挂载、提示词与动态档位上下文、compaction auto:false 与 /compact、技能目录、命令面（含 /wf-tier 不唤醒模型与作用域隔离）、官方工具面（无 ops_*/workflow/ralph、subagent 可用）、档位计划文档守卫、守卫 steer 与遥测、客户端快照、任务板与 worktree 两态均在活宿主成立`)
   if (skipped.length > 0) {
     console.log(`⚠ 本次有 ${skipped.length} 项未验证：${skipped.join('、')}（要当成失败请加 --strict）`)
   }

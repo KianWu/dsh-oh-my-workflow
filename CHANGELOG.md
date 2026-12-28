@@ -4,6 +4,50 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- **三档上限机制（`/wf-tier` + `preset/tier-cap.mjs`）**：档位是“本对话最多可以用到哪一档”，按会话持久化在 `command/run`（`data.args`）与成功 `command/done` 事件中，默认上限为「标准」。`/wf-tier` 只写入设置，**不调用 `agent.steer`**、不自行唤醒模型。`systemPrompt.context` 在每步准入刷新上限规则；`ctx.tools.guard` 在快速/标准上限下拒绝模型自动写入 `plans/`、`specs/`、`tickets/` 等超上限过程文档（`handoff/` 放行），用户显式执行的 `/wf-spec`、`/wf-tickets` 等命令在其轮次内豁免。子代理按父代理简报执行，不重复分档。
+- **操作按钮功能简介悬停提示**：「操作」页全部 13 个按钮以及导出按钮/路径输入框的 `title` 改为多行说明，依次展示按钮名与命令、对应技能（或注明纯控制命令）、功能简介与适用场景、点击后是否会把消息发给模型执行。
+- **手动导出计划文件**：面板「操作」页新增「导出最近计划为 .md」（可选绝对路径输入，留空默认写到 `~/.dsh/oh-my-workflow/plans/`）。只读取会话中最近一次 `exit_plan_mode` 的计划 Markdown，在快照路由上以 `action: 'export-plan'` 处理；使用独占写（`flag: 'wx'`）并在重名时自动追加序号，绝不覆盖已有文件。
+- **面板可靠性修正（UX 评审后）**：识别 `command/done` 业务错误（避免 RPC `ok:true` 掩盖 handler 失败而误关面板）、避免命令日志事件制造幽灵轮次、浅色主题警告/错误文字对比度修正、切会话或触发器卸载自动收起浮层、乐观档位请求期禁用与超时清理、切换会话快照不串数据、键盘焦点与 tab/tabpanel ARIA 关联、使用配置的 `handoffThreshold` 计算提示、`bottom` 锚定弹层与 `pointer-events:auto`、顶部三段页签 + 居中大字号当前上限布局贴近参考面板。
+- **统一控制面板**：对话界面只保留输入框左侧一个「工作流 · 当前上限」入口按钮（`conversation.input.left`）和一个 `shell.overlay` 浮层卡片（顶部 `档位 / 操作 / 验收` 三页签）。原来的底部状态条、三按钮档位芯片、每轮证据卡和助手消息后的按钮全部撤掉；补验证、转为工单、交接、写规格、评审、重置守卫、任务板等全部按钮收进「操作」页。命令 RPC 失败与 Promise reject 在面板内联展示。`/api/oh-my-workflow.snapshot` 新增 `tierCap`、`defaultTierCap` 和 `context`（占比、窗口、阈值、交接锁存状态）。
+
+### Changed
+
+- **适配 DSH `0.4.0-rc.1`**：`engines.dsh` 改为 `^0.4.0-rc.1`，版本升至 `0.7.0`。预设对齐 0.4 官方 `standard`（补 `progress-updates`、`time-context`、`tool-schedule`，`tool-subagent-control` 配 `interrupt: false`，更新 `plan-mode` 文案与平铺 subagent 委派行）。
+- **三档定义调整**：快速=不做计划不拷问直接执行；标准=轻量拷问聚焦需求后直接实现、不落实详细计划文档；深入=模型判断复杂时先调用 `workflow_plan`（在 `planning` 隔离组内挂载并声明 `inject: ['planMode', 'tools']`，共享同一份原生 `planMode` 控制器）进入宿主原生计划模式，只读探索、`ask_user_question` 拷问与拆分任务后调用 `exit_plan_mode` 弹出原生计划评审卡并在右侧展示计划（**不再往 `.agent/workflow/plans/` 写计划文件**）；用户点「批准」后原生流程退出计划模式并从下一步执行。计划评审处理后持久保存在本地会话日志中，可随时从回合尾部计划卡片重开。默认上限为「标准」，手动调到「深入」才解锁深入档。
+- **50% 上下文交接提醒**：守卫中的旧 `persist`（进度文件过期落盘）规则替换为 `handoff`（`handoffReminder: true`、`handoffThreshold: 0.5`）。同一越限区间在实际 steer 后锁存一次，占用低于 `阈值 - 0.05`（默认 45%）或执行 `/wf-stop` 时重置。`handoff` 技能改为向 `.agent/workflow/handoff/handoff-<task-slug>.md` 写交接文档并提示用户开新会话（无项目目录时回退系统临时目录）。
+
+### Removed
+
+- **dsh-ops 相关部分整体移除**：删除 `preset/ops-integration.mjs`、`dsh-ops` peer dependency、`verify-ops-integration.mjs` 与 `ops-outcome.test.mjs`；守卫核心（mutations/evidence/events/failures）与客户端证据镜像只认官方 `write`/`edit` 和 `bash`/`pwsh`（并保留宿主 `workspace/changes` 观测）；验收任务里的 OPS 工具用例改为官方工具用例。
+- **自定义压缩功能移除**：删除 `preset/compaction.mjs` 十段式压缩指令包装；Workflow 的 `compaction-basic` 配置 `auto: false`（关闭自动压力压缩、模型切换自动压缩与溢出自动重试压缩），保留手动 `/compact` 应急。
+- **退役 DSH 工具清理**：从预设移除 `dsh-workflow-ptc`、`dsh-tool-workflow`、`dsh-tool-ralph` 及 `workflowEngine` 隔离组；`wf-route` 与 persona 不再引用脚本 `workflow` 工具，并行扇出改用多个 `subagent`。
+
+### Verification
+
+- `npm test` 全绿（含新增 `test/tier-cap.test.mjs` 与重写的客户端测试）；`verify-host-contract.mjs` 针对新解包的 `0.4.0-rc.1` 宿主源码 **33 项**通过；`host-smoke.mjs --strict` 在真实 `0.4.0-rc.1` 临时 profile 上 **27 项**零跳过通过（新增 `workflow_plan` 与隔离 `planMode` 同实例联动、`exit_plan_mode` 工具准入和真实落盘导出不覆盖测试）（含 `checkGuards` 对上限的真实拦截与放行、`auto:false` 与手动 `/compact` 验证、工具面检查）。
+
+## [0.6.0] - 2026-12-14
+
+### Changed
+
+- **适配宿主 DSH 0.3.0-rc.1**（`engines.dsh` 由 `>=0.2.2-rc.1 <0.2.3-0` 改为 `>=0.3.0-rc.1 <0.4.0-0`）。0.5.0 在 0.3.0 宿主上会被整包拒绝（`incompatible-version`），预设一行都挂不上；本次改动让包重新可装载，并把仓库里钉住 0.2.2 宿主形状的校验与技能说明一并更新。
+  - **守卫 / 命令面 / 任务板 / 压缩包装 / 客户端支持行的运行时契约全部仍在**，无需改代码：`agent/turn-stopping`（serial，payload 带 `agent`/`turn`）、`agent.steer`、`session.snapshotEvents(fromSeq, toSeqExclusive)` 与 `session.seq`、`tool/call`·`tool/result`·`user/message`·`turn/end`·`agent-preset/selected`·`workspace/changes` 事件形状、`workspaceChanges.summary(sessionId, seq)`、`tokenMeter.contextPressure(session)`、`commands.register` 与 `CommandInvocation`、`skills.get(name, { scope, cwd, signal })` 与 `renderSkillContent`、`workingDirectory.ensure(agent, signal)`、`agentTeams.createTask/isEnabled`、`compaction` 引擎的 `summarize` 钩子、`connection.fetch.register({ path, methods, requestBody, fetch })`。
+  - **`Session` 类搬家**（v0.2.3-alpha.3）：`snapshotEvents` 现在定义在 `@deepseek-ai/dsh-session-store`，`dsh-session` 只剩类型与校验。守卫读的是实例，行为不变；`scripts/verify-host-contract.mjs` 的两条断言跟着改读 `dsh-session-store/lib/index.js`。
+  - **Team 工具的闸门换了机制**（v0.2.3-alpha.2「tool executors become root tool registries」）：`dsh-tool-agent-team` 不再用步骤时的 `when: ({ agent }) => enabled(agent)`，而是持有一个 `AgentToolRegistry`，按根会话的 Team 开关逐 Agent 增删四个 `team_task_*`。任务板只读 `agentTeams` 服务，语义不变（`/wf-board on` 之前会话看不到这四个工具）；宿主契约断言与冒烟改成断言新机制。
+  - **worktree 工具改名**（v0.2.2-rc.3）：`create_worktree` 并入 `enter_worktree`（同名已存在则进入、否则新建，返回 `created`），并新增 `exit_worktree` 回到源 checkout；`working_directory` 模型工具已移除。`preset/skills/st-worktree/SKILL.md`、README、`preset/skill-sources.json` 与 `test/task-board.test.mjs` 全部按新工具重写。
+  - **预设行清理**：`@deepseek-ai/dsh-tool-subagent` 的 `backgroundMode` 在 0.3.0 的 schema 里不存在（0.2.2 的包里也没有），子代理能否续聊现在由**提供方**声明 `continuable`（base 层的 `subagent-spawn-in-process` / `subagent-fork-in-process`）。该键一直是未知键，删掉它不改变运行时，只是不再让行声称一个它从未拥有的能力。
+  - **冒烟脚本**：`ctx.tools` 不再有 `schemas()` / `resolve()` / `definitions()`（旧的步骤时工具管线已删除），改为 `getAll(scope)`——无 `toolStep` 时该 scope 看到的条目就是模型可见的工具面；Team 工具的「已注册」用无 scope 视图断言，「本会话不可见」用 Agent scope 视图断言。
+  - **验证**：`npm test` 全绿（宿主契约 32 项、挂载 9 项、客户端静态校验、技能目录 25 项），`node scripts/host-smoke.mjs --host-root <解包的 0.3.0-rc.1 app.asar>/dsh` 24 项全绿。
+
+### Known limits
+
+- 客户端半边仍**没有浏览器自动化验证**：本次只做了静态核对（`slots.inject` + `slots.register` 写法、五个 slot 的种类与注册项、`turnTail` 的 `turn` / `commandview` 的 `node` owner props、`sessions.binding/retain`（不需要 `conversation` facet，因为插件不自己渲染 Conversation）、`binding.eventSource` / `binding.session.command`、React 19 下只用到 `createElement` 与 hooks、CSS 只用 class 选择器）。真实界面行为仍靠 README 的人工验收清单。
+- `dsh-ops@0.5.7` 自身也被 0.3.0 拒绝（`engines.dsh: >=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2`）。本包 0.5.0 不挂载 OPS 行、挂载的行也不再 import `dsh-ops/integration`（只有未挂载的 `preset/ops-integration.mjs` 还 import 它），所以预设照常工作；但 peer 依赖声明仍在，装了 OPS 的 profile 需要上游出兼容版本或先卸载。
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

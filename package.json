@@ -1,7 +1,7 @@
 {
   "name": "dsh-oh-my-workflow",
-  "version": "0.5.0",
-  "description": "oh-my-workflow：开箱即用的 AI 软件交付工作流。借鉴 Karpathy 的 AI 编程四原则（先想清楚、保持简单、只做必要修改、以可验证目标驱动执行）与 Claude Code 的行为系统提示词（信息足够就动手、一轮之内做完、只报告实际发生的事），融合 Matt Pocock 的工程技能包，内置 25 个技能、常驻行为规范段、九段式结构化压缩与“改完必须真验证”的轮次守卫，覆盖需求追问 → 写规格 → 拆工单 → 实现 → 评审 → 验证 → 交接；深入档文档优先、执行解耦，复杂/深入任务自动拆分并行委派子代理以控制上下文，让 AI 交付的代码真正可验收。",
+  "version": "0.7.0",
+  "description": "oh-my-workflow：适配 DSH 0.4 的 AI 软件交付工作流。通过输入框旁统一面板管理本对话「快速 / 标准 / 深入」档位上限（上限而非固定档位）、守卫状态与补验证/工单/交接动作；内置 25 个技能与“改完必须真验证”的轮次守卫；关闭自动压缩并在上下文使用达到窗口一半时提示交接新会话。",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -11,7 +11,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+    "dsh": "^0.4.0-rc.1"
   },
   "author": {
     "name": "KianWu",
@@ -40,8 +40,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.5",
-    "dsh-ops": ">=0.5.5 <0.6"
+    "@deepseek-ai/cordis": ">=4.0.5"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -65,7 +64,7 @@
     "dsh-oh-my-workflow": "bin/oh-my-workflow.mjs"
   },
   "scripts": {
-    "test": "node test/import-smoke.test.mjs && node test/mount-smoke.test.mjs && node test/guard.test.mjs && node test/guard-extended.test.mjs && node test/commands.test.mjs && node test/client.test.mjs && node test/task-board.test.mjs && node test/ops-outcome.test.mjs && node test/routing.test.mjs && node test/project-init.test.mjs && node test/uninstall-guard.test.mjs && node test/golden.test.mjs && node test/acceptance-graders.test.mjs && node scripts/verify-preset.mjs && node scripts/verify-ops-integration.mjs && node scripts/verify-skills.mjs && node scripts/verify-manifest.mjs && node scripts/verify-mount.mjs && node scripts/verify-host-contract.mjs && node scripts/verify-client.mjs",
+    "test": "node test/import-smoke.test.mjs && node test/mount-smoke.test.mjs && node test/guard.test.mjs && node test/guard-extended.test.mjs && node test/commands.test.mjs && node test/tier-cap.test.mjs && node test/plan-bridge.test.mjs && node test/client.test.mjs && node test/task-board.test.mjs && node test/routing.test.mjs && node test/project-init.test.mjs && node test/uninstall-guard.test.mjs && node test/golden.test.mjs && node test/acceptance-graders.test.mjs && node scripts/verify-preset.mjs && node scripts/verify-skills.mjs && node scripts/verify-manifest.mjs && node scripts/verify-mount.mjs && node scripts/verify-host-contract.mjs && node scripts/verify-client.mjs",
     "prepublishOnly": "node scripts/verify-manifest.mjs && node test/import-smoke.test.mjs && node test/mount-smoke.test.mjs && node scripts/host-smoke.mjs --strict",
     "init:project": "node scripts/init-project.mjs",
     "sync:skills": "node scripts/sync-skills.mjs",
@@ -76,7 +75,6 @@
     "acceptance:report": "node scripts/acceptance-report.mjs",
     "verify:skills": "node scripts/verify-skills.mjs",
     "verify:mount": "node scripts/verify-mount.mjs",
-    "verify:ops": "node scripts/verify-ops-integration.mjs",
     "verify:host": "node scripts/verify-host-contract.mjs",
     "verify:client": "node scripts/verify-client.mjs"
   },
