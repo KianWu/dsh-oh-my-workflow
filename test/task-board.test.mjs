@@ -674,12 +674,14 @@ check('the worktree skill exists, names the real tool, and is user-loadable', ()
   }
 })
 
-check('the persona line about worktrees has a landing point in the skill pack', () => {
+check('the wf-route guidance about worktrees has a landing point in the skill pack', () => {
   const preset = readFileSync(join(ROOT, 'preset', 'agent.cordis.yml'), 'utf8')
-  // The persona sentence is what makes the model think about isolation at all;
-  // if it disappears the skill is never reached.
-  assert.match(preset, /独立 git worktree/)
-  assert.match(preset, /宿主提供 worktree 工具时/)
+  // wf-route is referenced from the lean persona, and its routing body carries
+  // the worktree isolation rule; st-worktree is the dedicated loadable skill.
+  assert.match(preset, /wf-route/)
+  const route = readFileSync(join(ROOT, 'preset', 'skills', 'wf-route', 'SKILL.md'), 'utf8')
+  assert.match(route, /独立 git worktree/)
+  assert.match(route, /宿主提供 worktree 工具时/)
   // And the skill is loadable by the model, so it can find the landing point.
   const text = readFileSync(join(ROOT, 'preset', 'skills', 'st-worktree', 'SKILL.md'), 'utf8')
   assert.ok(!text.includes('disable-model-invocation: true'), 'st-worktree 必须能被模型自主加载')

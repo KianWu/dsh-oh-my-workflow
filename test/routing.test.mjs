@@ -41,10 +41,12 @@ check('quick tier directly executes without plans or grilling', () => {
   assert.match(route, /不建任何过程文档/)
 })
 
-check('standard tier grills to focus without detailed plan documents', () => {
-  assert.match(route, /轻量拷问聚焦需求/)
+check('standard tier gives concise A/B options for sign-off without plan documents', () => {
+  assert.match(route, /先只读诊断/)
+  assert.match(route, /A\/B 方案对比/)
   assert.match(route, /不落实详细计划文档/)
   assert.match(route, /plans\/.*specs\/.*tickets\//s)
+  assert.doesNotMatch(route, /## 路由输出/)
 })
 
 check('deep tier uses native workflow_plan and exit_plan_mode review, not plans folder', () => {
@@ -64,13 +66,12 @@ check('long task is an orthogonal branch and quick creates no process docs', () 
   assert.match(route, /快速档不创建 PROGRESS、ledger、plans/)
 })
 
-check('persona carries the ceiling rules and three tier labels', () => {
+check('persona stays lean and points to behavior protocol, context and wf-route', () => {
   assert.match(persona, /wf-route/)
+  assert.match(persona, /大胆假设，小心求证/)
+  assert.match(persona, /工作协议/)
   assert.match(persona, /档位上限/)
-  assert.match(persona, /快速档/)
-  assert.match(persona, /标准档/)
-  assert.match(persona, /深入档/)
-  assert.match(persona, /tier-cap\.mjs/)
+  assert.doesNotMatch(personaBody, /上限为快速：|上限为标准：|上限为深入：/)
   assert.doesNotMatch(personaBody, /compaction\.mjs/)
   assert.doesNotMatch(personaBody, /dsh-workflow-ptc|dsh-tool-workflow|dsh-tool-ralph|workflowEngine/)
   assert.doesNotMatch(personaBody, /dsh-ops|ops-integration/)
@@ -81,7 +82,6 @@ check('complex tasks route to subagent delegation, never retired workflow tool',
   assert.match(route, /subagent_fork/)
   assert.match(route, /并行/)
   assert.doesNotMatch(route, /`workflow`：/)
-  assert.match(persona, /subagent_fork/)
   assert.doesNotMatch(persona, /大批量扇出用 workflow/)
   assert.match(engineering, /委派/)
 })
@@ -94,14 +94,16 @@ check('preset compaction group keeps manual compact and disables auto compaction
   assert.match(tierCapModule, /tools\.guard/)
 })
 
-check('behavior contract keeps finish-in-one-turn, honesty and plan-mode yield', () => {
-  assert.match(behavior, /信息足够就动手/)
-  assert.match(behavior, /一轮之内做完/)
-  assert.match(behavior, /标准档不写详细计划文档/)
-  assert.match(behavior, /深入档走原生计划评审/)
+check('behavior contract fuses new protocol with approved-plan momentum and safety red lines', () => {
+  assert.match(behavior, /大胆假设，小心求证/)
+  assert.match(behavior, /任务分流与拍板点/)
+  assert.match(behavior, /执行底线与安全红线/)
+  assert.match(behavior, /workflow_plan/)
+  assert.match(behavior, /原生计划评审/)
   assert.match(behavior, /plan:policy/)
   assert.match(behavior, /interpolate: false/)
   assert.match(behavior, /SECTION_NAME = 'workflow:behavior'/)
+  assert.doesNotMatch(behavior, /信息足够就动手|只在三种情况下交回控制权|默认不写注释/)
   const order = behavior.match(/BEHAVIOR_ORDER = (-?\d+)/)
   assert.ok(order !== null && Number(order[1]) < 500)
 })
@@ -113,10 +115,8 @@ check('plan mode policy keeps official 0.4 recommendation wording', () => {
 
 check('parallel mutating subagents isolate in worktrees and recall prior sessions', () => {
   assert.match(route, /worktree/)
-  assert.match(persona, /worktree/)
   assert.match(route, /只让一个子代理动文件/)
   assert.match(route, /session_search/)
-  assert.match(persona, /session_search/)
 })
 
 check('handoff skill writes a handoff document, not a compression summary', () => {

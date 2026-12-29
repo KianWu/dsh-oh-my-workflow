@@ -123,26 +123,29 @@ function isChildSession(session) {
   return typeof session?.header?.parentSession === 'string' && session.header.parentSession !== ''
 }
 
-/** Model-facing runtime context text for one ceiling. */
+/**
+ * Model-facing runtime context text for one ceiling.
+ *
+ * Kept compact on purpose: this context refreshes on every admitted step, so
+ * it only restates the active ceiling's boundary, never the full tier rules
+ * (those live in `workflow:behavior` and the `wf-route` skill).
+ */
 export function tierCapContextText(cap) {
   const resolved = TIER_CAPS.includes(cap) ? cap : DEFAULT_TIER_CAP
-  const label = TIER_LABELS[resolved]
-  const lines = [
-    `本对话档位上限（用户在面板设置）：${label}（${resolved}）。可选实际档位只有：${ALLOWED_LABELS[resolved]}。`,
-    '上限表示“最多可以用到哪一档”，不是要求每个任务都用满上限：',
-    '- 快速档：不做任何计划、不拷问澄清、不主动进入 plan mode、不建任何过程文档，直接读取必要代码修改并验证。',
-    '- 标准档：先用 grilling / ask_user_question 轻量拷问聚焦需求（只问会改变做法的问题并给推荐答案；目标已明确可简短确认后直接做），然后直接实现并验证；不写详细计划文档（不写 .agent/workflow/plans/、specs/、tickets/）。',
-    '- 深入档：判断本任务适合深入时，第一步先单独调用 workflow_plan 工具开启宿主原生计划模式（不要先改文件，也不要同一批紧接着调 exit_plan_mode）；随后在原生只读计划模式下探索并用 ask_user_question 拷问澄清关键选择、对复杂任务做子任务拆分，最后调用 exit_plan_mode 提交以 # 标题开头的完整 Markdown 计划（目标与验收标准、任务拆分与依赖、实施步骤、验证方案）。宿主会弹出原生计划评审卡并在右侧边栏展示计划，不另写 .agent/workflow/plans/ 文件夹。用户点「批准」后原生流程退出计划模式、模型从下一步开始实现（批准即确认）；点「继续完善」则按反馈修订后重提。',
-  ]
   if (resolved === 'quick') {
-    lines.push('当前上限为快速：只能按快速档执行，禁止主动拷问流程、禁止调用 workflow_plan 和任何计划/过程文档。')
-  } else if (resolved === 'standard') {
-    lines.push('当前上限为标准：简单任务直接走快速档，需要澄清的任务走标准档；禁止自动调用 workflow_plan 进入深入档计划评审或写计划文档。')
-  } else {
-    lines.push('当前上限为深入：请按任务复杂度自行判断，简单任务仍走快速档、需要轻量澄清走标准档，不要为小任务调用 workflow_plan；只有真正复杂或高风险的任务才走深入档并调用 workflow_plan。')
+    return `本对话档位上限：${TIER_LABELS.quick}（quick）。只能按快速档执行：直接读取必要代码修改并验证，不做任何计划、不拷问澄清、不主动进入 plan mode 或调用 workflow_plan，不建任何过程文档（handoff 交接文档除外）。`
   }
-  lines.push('处理新的用户任务时用一行 `路由：快速档|标准档|深入档（理由）` 声明你本次实际选择的档位，随后按所选档位规则推进。')
-  return lines.join('\n')
+  if (resolved === 'standard') {
+    return [
+      `本对话档位上限：${TIER_LABELS.standard}（standard，可选快速档或标准档，不要求用满上限）。`,
+      '- 简单明确的改动直接做；未确认方案的新建系统/功能/多文件改动按工作协议在对话内给精炼 A/B 方案对比并标推荐项后暂停等拍板（用户明确说「直接按这个做」则跳过诊断）。',
+      '当前禁止自动调用 workflow_plan 进入深入档计划评审或写详细计划文档（plans/specs/tickets；用户手动 /wf-spec、/wf-tickets 等显式命令除外）。',
+    ].join('\n')
+  }
+  return [
+    `本对话档位上限：${TIER_LABELS.deep}（deep，可选快速档、标准档、深入档，不要求用满上限）。`,
+    '简单任务仍走快速档直接做；常规未确认方案可在对话内按工作协议给 A/B 方案拍板。只有真正复杂、含糊或高风险任务才走深入档：第一步单独调用 workflow_plan 开启原生计划模式（不要先改文件或同批调 exit_plan_mode），只读探索与澄清后调 exit_plan_mode 提交以 # 标题开头的完整计划，由原生计划评审卡拍板（点「批准」即确认并执行），不自动写 .agent/workflow/plans/ 目录。',
+  ].join('\n')
 }
 
 function pathsFromArguments(args) {

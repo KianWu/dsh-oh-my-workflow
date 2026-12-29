@@ -78,7 +78,7 @@ window.__ModuleLoader__.load({
 
     var TIERS = [
       { id: 'quick', label: '快速', hint: '不做任何计划、不拷问，直接执行并验证' },
-      { id: 'standard', label: '标准', hint: '按需拷问澄清需求后直接执行，不写详细计划文档' },
+      { id: 'standard', label: '标准', hint: '简单小改直接做；未确认方案先给精炼 A/B 对比拍板，不写详细计划文档' },
       { id: 'deep', label: '深入', hint: '模型按复杂度自选；深入时走原生计划评审（右侧计划页 + 评审卡），批准后执行' },
     ];
 

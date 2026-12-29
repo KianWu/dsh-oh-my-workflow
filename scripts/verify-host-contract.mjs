@@ -30,7 +30,7 @@ const isDsh04 = candidate => {
   } catch { return false }
 }
 if (process.env.DSH_ROOT && existsSync(join(process.env.DSH_ROOT, 'package.json')) && !isDsh04(process.env.DSH_ROOT)) {
-  console.error(`DSH_ROOT 指向的不是 DSH 0.4.x：${process.env.DSH_ROOT}；拒绝用旧版宿主校验 0.7.0`)
+  console.error(`DSH_ROOT 指向的不是 DSH 0.4.x：${process.env.DSH_ROOT}；拒绝用不兼容的宿主校验当前版本`)
   process.exit(1)
 }
 const hostRoot = CANDIDATES.find(candidate => existsSync(join(candidate, 'node_modules', '@deepseek-ai')) && isDsh04(candidate))

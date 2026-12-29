@@ -77,8 +77,8 @@ check('behavior registers one verbatim section before the tool sections', () => 
   assert.equal(section.interpolate, false)
   assert.ok(section.order < 500, 'behavior must sort before plan:policy')
   assert.ok(section.order < 1000, 'behavior must sort before tool:* sections')
-  assert.match(section.text, /信息足够就动手/)
-  assert.match(section.text, /证据与续跑/)
+  assert.match(section.text, /大胆假设，小心求证/)
+  assert.match(section.text, /执行底线与安全红线/)
 })
 
 check('behavior honours enabled:false and a text override', () => {

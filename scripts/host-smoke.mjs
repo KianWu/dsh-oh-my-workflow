@@ -230,9 +230,9 @@ try {
     } catch (error) {
       throw new Error(`提示词渲染失败：${String(error?.message ?? error)}`)
     }
-    must(text.includes('信息足够就动手'), `行为规范段没有进入渲染后的提示词；段名：${sections.map(section => section.name).join(', ')}`)
-    must(text.includes('证据与续跑'), '行为规范段缺少 0.5.0 的「证据与续跑」')
-    must(text.includes('Workflow 工作流预设'), 'persona 前缀没有渲染')
+    must(text.includes('大胆假设，小心求证'), `工作协议段没有进入渲染后的提示词；段名：${sections.map(section => section.name).join(', ')}`)
+    must(text.includes('执行底线与安全红线'), '工作协议缺少「执行底线与安全红线」')
+    must(text.includes('Workflow 预设'), 'persona 前缀没有渲染')
     return `${text.length} 字符，${sections.length} 段`
   })
 
@@ -309,7 +309,7 @@ try {
     return `${admitted.size} 个准入工具（官方 shell=${shells[0]}，read/write/edit/glob/grep 齐全，无 ops_*/workflow/ralph，subagent 可用）`
   })
 
-  await check('a synthetic unproven turn produces exactly one guard steer', async () => {
+  await check('a synthetic unproven turn produces zero guard steers under the preset defaults', async () => {
     const steers = []
     agent.steer = message => { steers.push(message) }
     agent.session.append('turn/start', { turn: 1 })
@@ -326,23 +326,44 @@ try {
       message: { role: 'tool', toolCallId: 'smoke-1', content: [] },
     }, { surfaceOp: 'append' })
     await agent.ctx.serial('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal })
-    must(steers.length === 1, `期望 1 条 steer，实际 ${steers.length}`)
-    const text = steers[0].content.map(block => block.text).join('\n')
-    must(text.includes('没有成功的验证命令'), `steer 文案不是证据规则：${text.slice(0, 60)}`)
-    must(steers[0].source?.kind === 'workflow-turn-guard', 'steer 的 source.kind 不对')
-    return text.slice(0, 32)
+    const meter = ctx.get('tokenMeter')
+    const originalPressure = meter?.contextPressure
+    try {
+      if (meter && typeof originalPressure === 'function') {
+        meter.contextPressure = () => ({ pressureTokens: 900, contextWindow: 1000 })
+      }
+      agent.session.append('turn/start', { turn: 2 })
+      agent.session.append('tool/call', {
+        turn: 2,
+        step: 1,
+        callId: 'smoke-pressure',
+        name: 'bash',
+        arguments: JSON.stringify({ command: 'node fail.js' }),
+      })
+      await agent.ctx.serial('agent/turn-stopping', { agent, turn: 2, signal: new AbortController().signal })
+    } finally {
+      if (meter && typeof originalPressure === 'function') meter.contextPressure = originalPressure
+    }
+    must(steers.length === 0, `守卫打回已全部默认关闭，未验证/高上下文压力下期望 0 条 steer，实际 ${steers.length}`)
+    return '未验证改动与 90% 上下文压力下均为 0 条守卫 steer'
   })
 
-  await check('the guard wrote its decision to telemetry inside the temp home', async () => {
+  await check('the guard still recorded its (non-steering) decision telemetry inside the temp home', async () => {
     const dir = join(home, 'oh-my-workflow', 'telemetry')
-    for (let attempt = 0; attempt < 40 && !existsSync(dir); attempt += 1) await sleep(25)
+    // The directory is created by mkdir just before appendFile resolves, so
+    // poll for the JSONL files themselves rather than the directory alone.
+    const jsonlFiles = () => (existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.jsonl')) : [])
+    let files = jsonlFiles()
+    for (let attempt = 0; attempt < 40 && files.length === 0; attempt += 1) {
+      await sleep(25)
+      files = jsonlFiles()
+    }
     must(existsSync(dir), `没有遥测目录：${dir}`)
-    const files = readdirSync(dir).filter(name => name.endsWith('.jsonl'))
     must(files.length > 0, '遥测目录里没有 JSONL')
     const lines = readFileSync(join(dir, files[0]), 'utf8').trim().split('\n').map(line => JSON.parse(line))
     const decision = lines.find(record => record.type === 'decision')
     must(decision !== undefined, '遥测里没有 decision 记录')
-    must(decision.rule === 'evidence', `decision.rule=${decision.rule}`)
+    must(decision.rule === 'allow', `预设关闭全部 steer 规则后 decision.rule 应为 allow，实际 ${decision.rule}`)
     return `${lines.length} 行`
   })
 
@@ -355,10 +376,12 @@ try {
     must(snapshot.workflow === true, `快照没有认出 workflow 会话：${JSON.stringify(snapshot).slice(0, 160)}`)
     must(snapshot.preset === 'workflow', `snapshot.preset=${String(snapshot.preset)}`)
     must(snapshot.chain !== null, '快照里没有 steer 链（守卫状态不可见）')
-    must(snapshot.chain.steers === 1, `steer 链应为 1（上面那一轮打回过一次），实际 ${snapshot.chain.steers}`)
+    must(snapshot.chain.steers === 0, `steer 链应为 0（未发生打回），实际 ${snapshot.chain.steers}`)
     must(snapshot.options !== null, '快照里没有生效选项（守卫没有记录）')
     must(snapshot.options.maxSteersPerChain === 4, `maxSteersPerChain=${String(snapshot.options.maxSteersPerChain)}`)
-    must(snapshot.options.evidence === true, '生效选项里 evidence 应为 true')
+    for (const key of ['evidence', 'unstick', 'escalate', 'handoffReminder', 'pending']) {
+      must(snapshot.options[key] === false, `生效选项里 ${key} 应为 false，实际 ${String(snapshot.options[key])}`)
+    }
     must(['quick', 'standard', 'deep'].includes(snapshot.tierCap), `snapshot.tierCap=${String(snapshot.tierCap)}`)
     must(snapshot.context !== null && typeof snapshot.context === 'object' && 'ratio' in snapshot.context, '快照缺少 context.ratio 字段')
     must(snapshot.context.handoffThreshold === 0.5, `handoffThreshold=${String(snapshot.context.handoffThreshold)}`)
@@ -488,7 +511,7 @@ try {
 
     const deepAssembly = await agent.ctx.get('systemPrompt').assemble({ scope, session: agent.session, agent, modelSelection: selection })
     const deepCtx = (deepAssembly.contexts ?? []).find(item => item.name === 'workflow:tier-cap')
-    must(deepCtx !== undefined && deepCtx.text.includes('当前上限为深入'), '动态上下文没有反映深入上限')
+    must(deepCtx !== undefined && deepCtx.text.includes('本对话档位上限：深入'), '动态上下文没有反映深入上限')
 
     const tools = agent.ctx.get('tools')
     const execFor = (filePath, id) => ({

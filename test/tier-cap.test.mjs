@@ -63,6 +63,11 @@ check('tierCapContextText states the allowed set for each ceiling without templa
   assert.match(tierCap.tierCapContextText('deep'), /workflow_plan/)
   assert.match(tierCap.tierCapContextText('deep'), /exit_plan_mode/)
   assert.doesNotMatch(tierCap.tierCapContextText('deep'), /\{\{/)
+  for (const cap of ['quick', 'standard', 'deep']) {
+    const text = tierCap.tierCapContextText(cap)
+    assert.ok(text.length < 450, `${cap} 档位上下文应保持精简（实际 ${text.length} 字符）`)
+    assert.doesNotMatch(text, /路由：/)
+  }
 })
 
 check('protectedPathForCap blocks plan docs by ceiling and always allows handoff', () => {
@@ -134,7 +139,7 @@ check('apply registers dynamic context and tool guard and disposes both cleanly'
   assert.equal(effects.length, 1)
   assert.equal(contexts.length, 1)
   assert.equal(contexts[0].interpolate, false)
-  assert.match(contexts[0].text({ session }), /当前上限为快速/)
+  assert.match(contexts[0].text({ session }), /本对话档位上限：快速/)
   assert.equal(guards.length, 1)
   assert.match(guards[0]({ name: 'write', arguments: { file_path: '.agent/workflow/PROGRESS-x.md' }, agent: { session } }), /档位上限/)
 

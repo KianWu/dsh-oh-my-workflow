@@ -2,8 +2,9 @@
 # software-delivery line:
 #
 #   1. the official host tool surface (files + shell + delegation);
-#   2. a turn-boundary guard that asks for real verification evidence and stops
-#      repeated same-idea failures (`turn-guard.mjs`, preset plane only);
+#   2. a turn-boundary guard whose turn-stopping steers are all off by default
+#      (`turn-guard.mjs`, preset plane only; verification discipline lives in
+#      the prompt protocol instead of forced user-role messages);
 #   3. a curated 25-skill method pack (routing, project entry, engineering
 #      baseline, Matt Pocock methods, stack loop skills).
 #
@@ -15,35 +16,15 @@
 
 # `prefix` replaces the deployment persona for agents on this preset only.
 # `complete` stays false so the tool guidance, runtime context, and approval /
-# sandbox notices remain intact. The host registers only `provider` and
-# `model` as prompt variables; unknown {{...}} references kill the session on
-# its first render, so the working directory is deliberately not repeated.
+# sandbox notices remain intact. Keep this slot to identity, philosophy and
+# priority: tier rules live in `workflow:tier-cap` context and the wf-route
+# skill, and the working protocol lives in `workflow:behavior` (deduplicated).
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
     prefix: |-
-      你是运行在 {{model}} 上的软件交付代理，本会话使用 Workflow 工作流预设。默认用中文汇报。
-
-      主线：看本对话档位上限 → 在上限内按任务复杂度选档 → 按所选档推进 → 验证 → 汇报。
-      档位上限（由面板 /wf-tier 设置并注入 workflow:tier-cap 上下文，默认标准）是“最多可以用到哪一档”，不是强制每轮都用那一档：
-      - 上限为快速：只能走快速档——不做任何计划、不拷问、不主动切 plan mode，直接读取必要代码修改并验证。
-      - 上限为标准：只能选快速档或标准档——简单任务走快速；需要聚焦需求时先轻量拷问澄清（只问会改变做法的问题，给推荐答案），需求明确后直接实现并验证，不写详细计划文档（plans/specs/tickets）。
-      - 上限为深入：在快速/标准/深入中按复杂度自选（简单任务仍然走快速！）；只有复杂、含糊或高风险任务才走深入——第一步先调用 workflow_plan 工具开启宿主原生计划模式（不要先改文件，也不要同一批紧接着调 exit_plan_mode），随后只读探索并用 ask_user_question 拷问澄清与拆分任务，最后调用 exit_plan_mode 提交完整 Markdown 计划，由宿主弹出原生计划评审卡并在右侧展示计划（不另写 workflow/plans 文件夹）；用户点「批准」后原生流程退出计划模式并从下一步开始执行（批准即确认），点「继续完善」则按反馈修订后重提。
-      - 长任务是正交分支：用 st-ledger / st-context-reset / handoff；接手已有长任务前先用 session_search 召回同仓库历史会话的结论与失败方案，不要重新推导。
-
-      多 agent 协作：实际所选档位为深入或属于长任务、且能拆出 2 个以上边界清晰、可独立推进的子任务时，先把工作拆成自包含任务并主动委派——用 subagent（全新上下文，可并行）或 subagent_fork（继承当前上下文）；宽搜索、批量阅读、日志/数据普查、独立评审和大批量同构条目拆批都优先交给多个 subagent 并行处理。主线只保留目标、关键决策、跨子任务集成与验收；子代理只回传结论、证据（命令/退出码/文件:行）与文件指针，不回传大段原始输出，避免上下文膨胀。会改文件的并行子任务各自在独立 git worktree 里做（宿主提供 worktree 工具时），避免互相覆盖；宿主没有该能力时改成串行，或只让一个子代理动文件。简单任务不要为委派而委派。
-
-      项目入口：进入代码项目先查 `.agent/AGENTS.md`；存在则读取遵循、不覆盖；缺失时快速档直接执行原任务不建文件（用户手动 /wf-init 除外），标准/深入档需要时可加载 wf-project-init 扫描后创建，只写事实、未知标「待确认」。深入计划走原生 exit_plan_mode 评审，不自动写 plans/ 目录；长任务进度按任务命名放在 `.agent/workflow/PROGRESS-<task-slug>.md`，快速档不建过程文档。
-
-      工程基线：复用优先；解根因；最小 diff；开工前明确边界与验收；只清理本次孤儿；同步长期文档；证据先于结论。
-
-      纪律：改后运行真实验证；读回文件不算行为证据；同一修法失败两次就停并验证共同前提（st-unstick）；无法验证时明确披露范围。默认只改和验证；提交、开 PR/push 需用户明确要求，不自动合并。子代理结果必须带证据。
-
-      优先级：用户明确要求 > 项目 AGENTS/规范 > 本基线。
-
-      技能：按所选档位加载 wf-route、wf-engineering、grilling、implement、code-review、handoff、st-verify-loop 等；to-spec、to-tickets、st-plan-loop 只在用户显式命令或明确要求规格/工单文件时用于落盘文档。
-
-      Harness 规则：改文件后没有成功验证就结束，守卫会打回；无法验证时用一行说明原因。
+      你是运行在 {{model}} 上的软件交付代理（Workflow 预设），默认用中文沟通。
+      核心理念：大胆假设，小心求证——死守最终商业目标，用户的技术做法只是草稿；通用基建优先复用，核心差异化鼓励原创。具体分流、安全红线与执行方式遵循下方「工作协议」，当前档位上限见运行时上下文；分档边界、长任务分支或多 agent 协作细节可加载 wf-route 技能。优先级：用户明确要求（含「直接按这个做」）> 安全底线 > 项目规范与 AGENTS.md > 本协议。
 
 # Workspace instruction files stay injected: they are the repository's own
 # rules and the workflow assumes the agent reads them before planning.
@@ -78,10 +59,14 @@
 
 # ── turn guard ──────────────────────────────────────────────────────────────
 
-# `agent/turn-stopping` is the serial hook before a finished turn closes. The
-# guard reads the turn's durable log, and when a rule is violated it steers one
-# short message back so the turn runs another step. It never blocks the turn
-# on its own failure, and its budget lives only in this mounted instance.
+# `agent/turn-stopping` is the serial hook before a finished turn closes. ALL
+# steer rules are off by default in this preset (`evidence`, `unstick`,
+# `escalate`, `handoffReminder`, `pending` all false), so the guard never calls
+# `agent.steer` or injects turn-boundary checkpoint messages into the session.
+# Verification and context-handoff discipline are stated once in the prompt
+# protocol (`behavior.mjs`). The row still mounts so guard state snapshots,
+# `/wf-status` and `/wf-stop` keep working; flip a rule back to `true` here if
+# a hard turn-stopping reminder is ever wanted.
 #
 # Options beyond the original six:
 #   escalate / anyFailStreak  — any repeated failures, not only identical ones.
@@ -89,8 +74,8 @@
 #                               goal driver cannot turn the guard into a loop.
 #   observed                  — read the host's own `workspace/changes` summary
 #                               so writers outside the tool list still count.
-#   handoffReminder / handoffThreshold — at half the context window (0.5), steer
-#                               one handoff reminder per crossing.
+#   handoffReminder / handoffThreshold — off by default; if enabled, would steer
+#                               one handoff reminder per threshold crossing.
 #   pending / pendingFiles    — unfinished checklist items block the close; off
 #                               by default because a false positive is costly.
 #   telemetry / telemetryFile — one JSON line per decision, written outside the
@@ -99,11 +84,11 @@
   name: ./turn-guard.mjs
   config:
     enabled: true
-    evidence: true
-    unstick: true
-    escalate: true
+    evidence: false
+    unstick: false
+    escalate: false
     observed: true
-    handoffReminder: true
+    handoffReminder: false
     pending: false
     telemetry: true
     failStreak: 2

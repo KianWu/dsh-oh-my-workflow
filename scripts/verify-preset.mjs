@@ -190,7 +190,8 @@ const guardConfig = preset.slice(preset.indexOf('- id: turn-guard'))
 for (const [key, label] of [
   ['observed: true', '宿主观测改动（workspace/changes）'],
   ['telemetry: true', '决策遥测'],
-  ['escalate: true', '任意失败升级阶梯'],
+  ['unstick:', '同类失败止损开关'],
+  ['escalate:', '任意失败升级开关'],
   ['maxSteersPerChain:', '跨轮 steer 上限'],
   ['handoffThreshold:', '交接提醒上下文阈值'],
   ['handoffReminder:', '交接提醒开关'],
